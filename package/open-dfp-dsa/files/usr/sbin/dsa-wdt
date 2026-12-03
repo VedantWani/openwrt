@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-wdt -- keep /dev/watchdog kicked while a DSA trial is pending, and let
+# the hardware reset the board when the trial is not confirmed in time.
+#
+#   dsa-wdt step   one decision; prints one word:
+#                    kicked    a trial is pending and its deadline has not passed
+#                    released  the trial is no longer pending; 'V' written
+#                    expired   the deadline has passed; no write
+#                    idle      no trial and nothing armed; no write
+#                    failed    a write to WDT_DEV failed (exit 1)
+#   dsa-wdt run    step every KICK_S seconds until the state is not 'kicked'
+#
+# Why this exists. odi-oss gives each client its own deadline in odi_wdt (the
+# "trial" client, 300 s). The DSA watchdog (realtek,rtl9602c-wdt) is one timer. So a
+# pending trial is guarded by kicking that timer, and at the deadline the
+# kicking stops and the hardware resets the board. U-Boot then boots
+# sw_commit, because dsa-trial revert and U-Boot's own tryactive handling both
+# leave sw_tryactive at 2 by then.
+#
+# Outside a trial this script never opens WDT_DEV. A normal boot does not
+# touch the timer. [A] If the Realtek driver arms the timer by itself at
+# probe, a permanent kicker would be needed; see TRIAL-SAFEMODE-DSA.md.
+#
+# Release. The trial record (dsa-trial's TRIAL) is gone, because confirm or
+# revert removed it. dsa-wdt writes the magic close 'V' and removes its ARMED
+# marker. Only a marker this script wrote is released.
+#
+# Expiry. The record is still there and the uptime is at or past the deadline.
+# Nothing is written. The timer runs out on its hardware timeout, which is not
+# DEADLINE_S; the reset comes within one hardware timeout after the last kick.
+#
+# A dsa-wdt that dies without 'V' leaves the timer running, so the board still
+# resets. Writes to WDT_DEV are appends: the Linux watchdog ignores the data
+# except for 'V'.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+TRIAL=${TRIAL:-/var/config/dsa-trial}
+ARMED=${ARMED:-/var/run/dsa-wdt.armed}
+WDT_DEV=${WDT_DEV:-/dev/watchdog}
+UPTIME=${UPTIME:-/proc/uptime}
+KMSG=${KMSG:-/dev/kmsg}
+DEADLINE_S=${DEADLINE_S:-300}
+KICK_S=${KICK_S:-5}
+SLEEP=${SLEEP:-sleep}
+
+event() {
+	_ev_name=$1
+	shift
+	printf '<5>dsa-wdt: event=%s %s\n' "$_ev_name" "$*" 2>/dev/null >> "$KMSG" || true
+	# stderr: run() captures the state word from stdout with $(step).
+	echo "dsa-wdt: event=$_ev_name $*" >&2
+}
+
+uptime_s() {
+	_u=$(cut -d. -f1 "$UPTIME" 2>/dev/null | sed -n '1p')
+	case $_u in
+	'' | *[!0-9]*) echo 0 ;;
+	*) echo "$_u" ;;
+	esac
+}
+
+write_file() {
+	printf '%s\n' "$2" > "$1.new.$$" 2>/dev/null && mv "$1.new.$$" "$1" 2>/dev/null && return 0
+	rm -f "$1.new.$$"
+	return 1
+}
+
+step() {
+	_now=$(uptime_s)
+	if [ ! -f "$TRIAL" ]; then
+		if [ -f "$ARMED" ]; then
+			if printf 'V' >> "$WDT_DEV" 2>/dev/null; then
+				rm -f "$ARMED"
+				event wdt_released "trial no longer pending; watchdog stopped"
+				echo released
+				return 0
+			fi
+			event wdt_release_failed "$WDT_DEV: the timer keeps running and will reset the board"
+			echo failed
+			return 1
+		fi
+		echo idle
+		return 0
+	fi
+	if [ ! -f "$ARMED" ]; then
+		_dl=$((_now + DEADLINE_S))
+		write_file "$ARMED" "deadline=$_dl" || {
+			event wdt_arm_failed "cannot write $ARMED"
+			echo failed
+			return 1
+		}
+		event wdt_armed "deadline=$_dl uptime=$_now"
+	fi
+	_dl=$(sed -n 's/^deadline=\([0-9][0-9]*\)$/\1/p' "$ARMED" 2>/dev/null | sed -n '1p')
+	case $_dl in
+	'' | *[!0-9]*)
+		# An unreadable deadline is treated as expired: stop kicking.
+		echo expired
+		return 0
+		;;
+	esac
+	if [ "$_now" -ge "$_dl" ]; then
+		echo expired
+		return 0
+	fi
+	if printf 'k' >> "$WDT_DEV" 2>/dev/null; then
+		echo kicked
+		return 0
+	fi
+	event wdt_kick_failed "$WDT_DEV: the trial is not guarded"
+	echo failed
+	return 1
+}
+
+run() {
+	_elapsed=0
+	while :; do
+		case $(step) in
+		kicked) ;;
+		*) return 0 ;;
+		esac
+		_elapsed=$((_elapsed + KICK_S))
+		if [ "$_elapsed" -ge "$DEADLINE_S" ]; then
+			event wdt_expired "no confirm in ${DEADLINE_S}s; kicking stopped"
+			return 0
+		fi
+		"$SLEEP" "$KICK_S"
+	done
+}
+
+case ${1:-} in
+step)
+	[ $# -eq 1 ] || { echo "usage: dsa-wdt step|run" >&2; exit 2; }
+	step
+	exit $?
+	;;
+run)
+	run
+	;;
+*)
+	echo "usage: dsa-wdt step|run" >&2
+	exit 2
+	;;
+esac
+exit 0

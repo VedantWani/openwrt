@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-diag bundle
+#
+# DSA replacement for odi-diag (odi-config). Writes a tar.gz of read-only
+# status for a support request and prints its path (the page reads it back
+# from there). Output: DIAG_OUT, default /tmp/odi-diag.tar.gz.
+#
+# Contents: the dsa-status summary and L2 table, the firmware status, the
+# onu-update status, the `pon` output, the omcid status and rules, the
+# kernel and release identity, and the PON and host interface counters.
+#
+# Never included: the odi store (/var/config, odi.conf, lastgood*.xml, which
+# hold the PLOAM and LOID passwords), omcid `phone`/`phone_secrets`/`login`
+# (SIP and PPPoE secrets), and any ubus method that returns a password.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+DSA_STATUS=${DSA_STATUS:-/usr/sbin/dsa-status}
+DSA_FIRMWARE=${DSA_FIRMWARE:-/usr/sbin/dsa-firmware}
+ONU_UPDATE=${ONU_UPDATE:-/usr/sbin/onu-update}
+PON_CMD=${PON_CMD:-pon}
+UBUS=${UBUS:-ubus}
+OUT=${DIAG_OUT:-/tmp/odi-diag.tar.gz}
+PROC_RELEASE=${PROC_RELEASE:-/etc/openwrt_release}
+
+usage() {
+	echo "usage: dsa-diag bundle" >&2
+	exit 2
+}
+
+# grab NAME CMD...: run CMD into $D/NAME, bounded and stdin closed. A failed
+# command leaves an empty file, so the bundle always lists every name.
+grab() {
+	name=$1
+	shift
+	timeout 20 "$@" </dev/null >"$D/$name" 2>/dev/null
+	return 0
+}
+
+bundle() {
+	D=$(timeout 5 mktemp -d /tmp/dsa-diag.XXXXXX) || { echo "dsa-diag: no temp dir" >&2; exit 1; }
+	trap 'timeout 5 rm -rf "$D"' EXIT INT TERM
+
+	grab summary.json "$DSA_STATUS" summary
+	grab l2.json "$DSA_STATUS" l2
+	grab firmware.json "$DSA_FIRMWARE" status
+	grab onu-update.txt "$ONU_UPDATE" status
+	grab pon.txt "$PON_CMD"
+	grab omcid-status.json "$UBUS" call omcid status
+	grab omcid-rules.json "$UBUS" call omcid rules
+	grab uname.txt uname -a
+	grab release.txt cat "$PROC_RELEASE"
+	grab cmdline.txt cat /proc/cmdline
+	grab version.txt cat /proc/version
+	grab net-stats.txt sh -c 'for f in /sys/class/net/*/statistics/rx_bytes /sys/class/net/*/statistics/tx_bytes; do [ -r "$f" ] && echo "$f $(cat "$f")"; done'
+
+	mkdir -p "$(dirname "$OUT")" || return 1
+	tmp=$OUT.tmp.$$
+	if ! timeout 60 tar -czf "$tmp" -C "$D" . 2>/dev/null </dev/null; then
+		rm -f "$tmp"
+		echo "dsa-diag: tar failed" >&2
+		return 1
+	fi
+	mv "$tmp" "$OUT" || return 1
+	printf '%s\n' "$OUT"
+}
+
+case "${1:-}" in
+bundle)
+	[ $# -eq 1 ] || usage
+	bundle
+	;;
+*)
+	usage
+	;;
+esac

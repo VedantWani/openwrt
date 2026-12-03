@@ -1,0 +1,435 @@
+Subject: rtl9602c: gate L3/NAT and PTP, drop the 2C3 DTB, trim routing diag
+
+For the 2C2 stock 1328 KiB slot (1,359,872 B). Adds CONFIG_NET_DSA_RTL9602C_L34
+(default n: bridge-only port; L3/NAT/NAPT/PPPoE routing and the netfilter
+flowtable offload compile out, with stubs) and CONFIG_NET_DSA_RTL9602C_PTP (default
+y: rtl9602c-ptp.o is built only when set). Removes the 2C3 DTB from the built-in
+list (2C2 stays first) and does not change the bridge, VLAN, flower/ACL, QoS, SVLAN,
+SPI, MTD, GPIO, WDT or SYSVIPC paths. The stage-1 config also needs
+IP_ROUTE_MULTIPATH=n and IP_ROUTE_VERBOSE=n (set in the build config, not here).
+The flower PPPoE field selectors (rtl9602c_fsel_pppoe_setup) stay built.
+
+---
+diff --git a/arch/mips/boot/dts/realtek/Makefile b/arch/mips/boot/dts/realtek/Makefile
+index 9ac173f5a..86fc03c5c 100644
+--- a/arch/mips/boot/dts/realtek/Makefile
++++ b/arch/mips/boot/dts/realtek/Makefile
+@@ -7,4 +7,3 @@
+ dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cisco_sg220-26.dtb
+ dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cameo-rtl9302c-2x-rtl8224-2xge.dtb
+ dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c2.dtb
+-dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c3.dtb
+diff --git a/drivers/net/dsa/realtek/Kconfig b/drivers/net/dsa/realtek/Kconfig
+index 2cbe46dea..53574a52d 100644
+--- a/drivers/net/dsa/realtek/Kconfig
++++ b/drivers/net/dsa/realtek/Kconfig
+@@ -113,6 +113,29 @@ config NET_DSA_RTL9602C
+ 	  Say Y or M on an RTL9602C board. To compile this driver as a module,
+ 	  choose M here: the module will be called rtl9602c.
+ 
++config NET_DSA_RTL9602C_PTP
++	bool "RTL9602C IEEE 1588 clock and timestamping"
++	depends on NET_DSA_RTL9602C
++	default y
++	help
++	  Build the switch's PTP block: the PTP hardware clock, the hardware
++	  timestamps, the transparent-clock modes, the PON time hooks and the
++	  ptp devlink parameters. Off, the driver registers no PTP clock and
++	  its timestamp hooks answer -EOPNOTSUPP.
++
++	  If unsure, say Y.
++
++config NET_DSA_RTL9602C_L34
++	bool "RTL9602C L3/NAT engine (routing, NAPT, PPPoE routing)"
++	depends on NET_DSA_RTL9602C
++	default n
++	help
++	  Build the L3/NAT engine: routing, NAPT, PPPoE routing, netfilter
++	  flowtable offload and their debugfs views. Off, the switch runs as
++	  a bridge; the tc flower, ACL, QoS and SVLAN paths are unaffected.
++
++	  If unsure, say N.
++
+ config NET_DSA_RTL9602C_KUNIT_TEST
+ 	bool "KUnit tests of the Realtek RTL9602C switch driver" if !KUNIT_ALL_TESTS
+ 	depends on NET_DSA_RTL9602C && KUNIT=y
+diff --git a/drivers/net/dsa/realtek/Makefile b/drivers/net/dsa/realtek/Makefile
+index 77fa3b65d..3d5a2d721 100644
+--- a/drivers/net/dsa/realtek/Makefile
++++ b/drivers/net/dsa/realtek/Makefile
+@@ -17,4 +17,5 @@ rtl8366-objs 				+= rtl8366rb-leds.o
+ endif
+ obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb.o
+ obj-$(CONFIG_NET_DSA_RTL9602C)		+= rtl9602c.o
+-rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o rtl9602c-ptp.o
++rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o
++rtl9602c-$(CONFIG_NET_DSA_RTL9602C_PTP) += rtl9602c-ptp.o
+diff --git a/drivers/net/dsa/realtek/rtl9602c-offload.c b/drivers/net/dsa/realtek/rtl9602c-offload.c
+index ef2d64123..09aa6e7c9 100644
+--- a/drivers/net/dsa/realtek/rtl9602c-offload.c
++++ b/drivers/net/dsa/realtek/rtl9602c-offload.c
+@@ -97,6 +97,7 @@ const struct rtl9602c_storm_class_row rtl9602c_storm_class[] = {
+ 	{ "igmp",		RTL9602C_STORM_IGMP_EN, RTL9602C_STORM_IGMP_METER_SEL },
+ };
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * The L3/NAT engine's tables, by selector: the data words of an entry and the
+  * rows the driver uses. A selector without rows names no table: an access to
+@@ -224,6 +225,7 @@ static int rtl9602c_nat_tbl_write(struct rtl9602c_priv *p, unsigned int table,
+ 	mutex_unlock(&p->table_lock);
+ 	return err;
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /*
+  * A classifier entry as composed here: the bits of rule word 0 to compare and
+@@ -1909,6 +1911,7 @@ static int rtl9602c_setup_ets(struct rtl9602c_priv *p, int port,
+ 	return err;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * netfilter's flowtable offload. netfilter offers each direction of a flow as a
+  * flower rule, once to each device of the flowtable. The L3/NAT engine carries
+@@ -1953,7 +1956,9 @@ static void rtl9602c_flow_dump_actions(struct rtl9602c_priv *p,
+ 		}
+ 	}
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * A flow's PPPoE egress, from its rule: the session, -1 for none; the
+  * concentrator's and the egress port's Ethernet addresses; the device the
+@@ -2237,6 +2242,7 @@ static int rtl9602c_setup_ft_block(struct dsa_switch *ds, int port,
+ 		return -EOPNOTSUPP;
+ 	}
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /**
+  * rtl9602c_port_setup_tc() - offload a qdisc or a flowtable
+@@ -2261,8 +2267,10 @@ int rtl9602c_port_setup_tc(struct dsa_switch *ds, int port,
+ 		return rtl9602c_setup_tbf(p, port, type_data);
+ 	case TC_SETUP_QDISC_ETS:
+ 		return rtl9602c_setup_ets(p, port, type_data);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ 	case TC_SETUP_FT:
+ 		return rtl9602c_setup_ft_block(ds, port, type_data);
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -4449,6 +4457,7 @@ void rtl9602c_port_policer_del(struct dsa_switch *ds, int port)
+ 		     FIELD_PREP(RTL9602C_POLICE_PORT_RATE, RTL9602C_POLICE_PORT_RATE_MAX));
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /**
+  * rtl9602c_nat_clear() - empty the L3/NAT engine's tables
+  * @p: the switch
+@@ -4492,6 +4501,7 @@ void rtl9602c_nat_clear(struct rtl9602c_priv *p)
+ 			dirty, dirty == 1 ? "y" : "ies",
+ 			ktime_ms_delta(ktime_get(), t0));
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /*
+  * qdepth: for each port and queue, the buffer pages it holds now and the most
+@@ -4562,6 +4572,7 @@ static ssize_t rtl9602c_qdepth_write(struct file *file, const char __user *ubuf,
+ 	return len;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * The flow records start empty, as the tables do. They come from a cache of
+  * their own: kmalloc() would round each up to ARCH_DMA_MINALIGN, 128 bytes on
+@@ -7909,6 +7920,7 @@ static void rtl9602c_l34_flows_release_port(struct rtl9602c_priv *p, int port)
+ 		pr_debug("<flow> block for port %d freed, %u flow(s) released with it\n",
+ 			 port, freed);
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /*
+  * qos: the words of the blocks that setup returns to their reset values, raw.
+@@ -8334,6 +8346,7 @@ static ssize_t rtl9602c_egress_capture_write(struct file *file,
+ 	return len;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * The tables the l3nat view prints: name, selector, words, and the rows shown,
+  * the first four of each large table and every row of the small ones.
+@@ -8483,6 +8496,7 @@ static const struct file_operations rtl9602c_l3neigh6_fops = {
+ 	.llseek		= seq_lseek,
+ 	.release	= single_release,
+ };
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ static const struct file_operations rtl9602c_rma_fops = {
+ 	.owner		= THIS_MODULE,
+@@ -8509,6 +8523,7 @@ static const struct file_operations rtl9602c_egress_capture_fops = {
+ 	.release	= single_release,
+ };
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * l3flow: the engine's enable and configuration words, the PPPoE hit bits, word
+  * 0 of the NAPT hit bitmap, the hit bitmaps of the five-tuple, IPv6 neighbour
+@@ -8585,6 +8600,7 @@ static const struct file_operations rtl9602c_l3nat_fops = {
+ 	.llseek		= seq_lseek,
+ 	.release	= single_release,
+ };
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ static const struct file_operations rtl9602c_qdepth_fops = {
+ 	.owner		= THIS_MODULE,
+@@ -8595,6 +8611,7 @@ static const struct file_operations rtl9602c_qdepth_fops = {
+ 	.release	= single_release,
+ };
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * l3capture: the engine's per-frame capture. A read gives the control word
+  * decoded (mode, armed, busy), the 14 input words, the engine's parse of the
+@@ -8656,6 +8673,7 @@ static ssize_t rtl9602c_l3capture_write(struct file *file, const char __user *ub
+ 		atv ? "on" : "off", rtl9602c_r(p, RTL9602C_L3_CAPTURE_CTRL));
+ 	return len;
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /*
+  * fsel: the 16 user field selectors, each as "<n> <origin> <offset>". Writing
+@@ -8718,6 +8736,7 @@ static const struct file_operations rtl9602c_fsel_fops = {
+ 	.release	= single_release,
+ };
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ static const struct file_operations rtl9602c_l3capture_fops = {
+ 	.owner		= THIS_MODULE,
+ 	.open		= rtl9602c_l3capture_open,
+@@ -8726,7 +8745,9 @@ static const struct file_operations rtl9602c_l3capture_fops = {
+ 	.llseek		= seq_lseek,
+ 	.release	= single_release,
+ };
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ /*
+  * A resolved ARP neighbour as a next hop. Its device needs an L3-interface row
+  * and must be, or run over, a switch port. Its address-table entry is placed
+@@ -9076,6 +9097,7 @@ void rtl9602c_l34_notifiers_unregister(struct rtl9602c_priv *p)
+ 	cancel_work_sync(&p->l34_fib_work);
+ 	rtl9602c_l34_q_drain(p);
+ }
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 
+ /**
+  * rtl9602c_offload_debugfs_init() - create this file's debugfs views
+@@ -9095,22 +9117,26 @@ void rtl9602c_offload_debugfs_init(struct rtl9602c_priv *p)
+ 			    &rtl9602c_svlan_fops);
+ 	debugfs_create_file("egress_capture", 0600, p->debugfs, p,
+ 			    &rtl9602c_egress_capture_fops);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ 	debugfs_create_file("l3nat", 0400, p->debugfs, p,
+ 			    &rtl9602c_l3nat_fops);
+ 	debugfs_create_file("l3flow", 0400, p->debugfs, p,
+ 			    &rtl9602c_l3flow_fops);
+ 	debugfs_create_file("l3neigh6", 0400, p->debugfs, p,
+ 			    &rtl9602c_l3neigh6_fops);
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 	debugfs_create_file("l2learn", 0400, p->debugfs, p,
+ 			    &rtl9602c_l2learn_fops);
+ 	debugfs_create_file("qos", 0400, p->debugfs, p, &rtl9602c_qos_fops);
+ 	debugfs_create_file("cf", 0400, p->debugfs, p,
+ 			    &rtl9602c_cf_fops);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ 	debugfs_create_file("l3capture", 0600, p->debugfs, p,
+ 			    &rtl9602c_l3capture_fops);
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ 	debugfs_create_file("fsel", 0600, p->debugfs, p, &rtl9602c_fsel_fops);
+ }
+ 
+-#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_KUNIT_TEST)
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_KUNIT_TEST) && IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ #include "rtl9602c-offload-test.c"
+ #endif
+diff --git a/drivers/net/dsa/realtek/rtl9602c.h b/drivers/net/dsa/realtek/rtl9602c.h
+index cd2410393..179514c4c 100644
+--- a/drivers/net/dsa/realtek/rtl9602c.h
++++ b/drivers/net/dsa/realtek/rtl9602c.h
+@@ -2692,7 +2692,9 @@ int rtl9602c_cls_flower_stats(struct dsa_switch *ds, int port, struct flow_cls_o
+ void rtl9602c_acl_log_fold(struct rtl9602c_priv *p);
+ int rtl9602c_cls_flower_del(struct dsa_switch *ds, int port, struct flow_cls_offload *cls,
+ 			    bool ingress);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_PTP)
+ int rtl9602c_get_ts_info(struct dsa_switch *ds, int port, struct kernel_ethtool_ts_info *ts);
++#endif /* CONFIG_NET_DSA_RTL9602C_PTP */
+ int rtl9602c_optics_i2c_add(struct rtl9602c_priv *p);
+ void rtl9602c_l2_clear(struct rtl9602c_priv *p);
+ int rtl9602c_l2_l3lookup_cpu(struct rtl9602c_priv *p, bool on);
+@@ -2709,13 +2711,17 @@ int rtl9602c_l2_nexthop_place(struct rtl9602c_priv *p, const unsigned char *mac,
+ 			      int port, u16 *want_vid, unsigned int *slot);
+ int rtl9602c_l2_nexthop_drop(struct rtl9602c_priv *p, const unsigned char *mac,
+ 			     u16 vid);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ void rtl9602c_nat_clear(struct rtl9602c_priv *p);
+ void rtl9602c_l34_init(struct rtl9602c_priv *p);
+ void rtl9602c_l34_fini(struct rtl9602c_priv *p);
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ void rtl9602c_filter_qos_reset(struct rtl9602c_priv *p);
+ void rtl9602c_svlan_setup(struct rtl9602c_priv *p);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
+ void rtl9602c_l34_notifiers_register(struct rtl9602c_priv *p);
+ void rtl9602c_l34_notifiers_unregister(struct rtl9602c_priv *p);
++#endif /* CONFIG_NET_DSA_RTL9602C_L34 */
+ void rtl9602c_meter_free(struct rtl9602c_priv *p, unsigned int meter);
+ int rtl9602c_gem_ds_limit(struct rtl9602c_priv *p, unsigned int flow, u64 rate,
+ 			  u32 burst, struct netlink_ext_ack *extack);
+@@ -2748,11 +2754,13 @@ int rtl9602c_port_fdb_dump(struct dsa_switch *ds, int port, dsa_fdb_dump_cb_t *c
+ int rtl9602c_port_get_apptrust(struct dsa_switch *ds, int port, u8 *sel, int *nsel);
+ int rtl9602c_port_get_default_prio(struct dsa_switch *ds, int port);
+ int rtl9602c_port_get_dscp_prio(struct dsa_switch *ds, int port, u8 dscp);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_PTP)
+ int rtl9602c_port_hwtstamp_get(struct dsa_switch *ds, int port,
+ 			       struct kernel_hwtstamp_config *config);
+ int rtl9602c_port_hwtstamp_set(struct dsa_switch *ds, int port,
+ 			       struct kernel_hwtstamp_config *config,
+ 			       struct netlink_ext_ack *extack);
++#endif /* CONFIG_NET_DSA_RTL9602C_PTP */
+ int rtl9602c_port_max_mtu(struct dsa_switch *ds, int port);
+ int rtl9602c_port_mdb_add(struct dsa_switch *ds, int port,
+ 			  const struct switchdev_obj_port_mdb *mdb, struct dsa_db db);
+@@ -2769,10 +2777,12 @@ void rtl9602c_port_policer_del(struct dsa_switch *ds, int port);
+ int rtl9602c_port_pre_bridge_flags(struct dsa_switch *ds, int port,
+ 				   struct switchdev_brport_flags flags,
+ 				   struct netlink_ext_ack *extack);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_PTP)
+ bool rtl9602c_port_rxtstamp(struct dsa_switch *ds, int port,
+ 			    struct sk_buff *skb, unsigned int type);
+ void rtl9602c_port_txtstamp(struct dsa_switch *ds, int port,
+ 			    struct sk_buff *skb);
++#endif /* CONFIG_NET_DSA_RTL9602C_PTP */
+ int rtl9602c_port_set_apptrust(struct dsa_switch *ds, int port, const u8 *sel, int nsel);
+ int rtl9602c_port_set_pcp_rewr(struct dsa_switch *ds, int port, const u8 *pcp, u8 mapped);
+ int rtl9602c_port_set_default_prio(struct dsa_switch *ds, int port, u8 prio);
+@@ -2786,6 +2796,7 @@ int rtl9602c_port_vlan_del(struct dsa_switch *ds, int port,
+ 			   const struct switchdev_obj_port_vlan *vlan);
+ int rtl9602c_port_vlan_filtering(struct dsa_switch *ds, int port, bool on,
+ 				 struct netlink_ext_ack *extack);
++#if IS_ENABLED(CONFIG_NET_DSA_RTL9602C_PTP)
+ void rtl9602c_ptp_debugfs_init(struct rtl9602c_priv *p);
+ u64 rtl9602c_ptp_rd_sec(struct rtl9602c_priv *p, u32 base);
+ void rtl9602c_ptp_now(struct rtl9602c_priv *p, struct timespec64 *ts);
+@@ -2799,6 +2810,7 @@ int rtl9602c_ptp_tc_set(struct rtl9602c_priv *p, const char *mode);
+ void rtl9602c_ptp_tc_get(struct rtl9602c_priv *p, char *buf, size_t len);
+ int rtl9602c_ptp_path_delay_set(struct rtl9602c_priv *p, u32 ns);
+ u32 rtl9602c_ptp_path_delay_get(struct rtl9602c_priv *p);
++#endif /* CONFIG_NET_DSA_RTL9602C_PTP */
+ u32 rtl9602c_r(struct rtl9602c_priv *p, u32 off);
+ void rtl9602c_rmw(struct rtl9602c_priv *p, u32 off, u32 clr, u32 set);
+ void rtl9602c_irq_enable(struct rtl9602c_priv *p, u32 clr, u32 set);
+@@ -2823,6 +2835,102 @@ int rtl9602c_table_write(struct rtl9602c_priv *p, unsigned int type, unsigned in
+ 			 unsigned int words);
+ void rtl9602c_w(struct rtl9602c_priv *p, u32 off, u32 val);
+ 
++#if !IS_ENABLED(CONFIG_NET_DSA_RTL9602C_PTP)
++/* PTP compiled out: no clock, no timestamps, nothing to tune. */
++static inline int rtl9602c_get_ts_info(struct dsa_switch *ds, int port,
++				       struct kernel_ethtool_ts_info *ts)
++{
++	return -EOPNOTSUPP;
++}
++static inline int rtl9602c_port_hwtstamp_get(struct dsa_switch *ds, int port,
++					     struct kernel_hwtstamp_config *config)
++{
++	return -EOPNOTSUPP;
++}
++static inline int rtl9602c_port_hwtstamp_set(struct dsa_switch *ds, int port,
++					     struct kernel_hwtstamp_config *config,
++					     struct netlink_ext_ack *extack)
++{
++	return -EOPNOTSUPP;
++}
++static inline bool rtl9602c_port_rxtstamp(struct dsa_switch *ds, int port,
++					  struct sk_buff *skb, unsigned int type)
++{
++	return false;
++}
++static inline void rtl9602c_port_txtstamp(struct dsa_switch *ds, int port,
++					  struct sk_buff *skb)
++{
++}
++static inline void rtl9602c_ptp_debugfs_init(struct rtl9602c_priv *p)
++{
++}
++static inline u64 rtl9602c_ptp_rd_sec(struct rtl9602c_priv *p, u32 base)
++{
++	return 0;
++}
++static inline void rtl9602c_ptp_now(struct rtl9602c_priv *p, struct timespec64 *ts)
++{
++	ts->tv_sec = 0;
++	ts->tv_nsec = 0;
++}
++static inline int rtl9602c_ptp_register(struct rtl9602c_priv *p)
++{
++	return 0;
++}
++static inline void rtl9602c_ptp_unregister(struct rtl9602c_priv *p)
++{
++}
++static inline int rtl9602c_ptp_pon_tod(struct rtl9602c_priv *p,
++				       const struct timespec64 *ts,
++				       unsigned long delay)
++{
++	return -EOPNOTSUPP;
++}
++static inline void rtl9602c_ptp_pon_irq(struct rtl9602c_priv *p)
++{
++}
++static inline void rtl9602c_ptp_pon_second(struct rtl9602c_priv *p)
++{
++}
++static inline int rtl9602c_ptp_tc_set(struct rtl9602c_priv *p, const char *mode)
++{
++	return -EOPNOTSUPP;
++}
++static inline void rtl9602c_ptp_tc_get(struct rtl9602c_priv *p, char *buf, size_t len)
++{
++	strscpy(buf, "off", len);
++}
++static inline int rtl9602c_ptp_path_delay_set(struct rtl9602c_priv *p, u32 ns)
++{
++	return -EOPNOTSUPP;
++}
++static inline u32 rtl9602c_ptp_path_delay_get(struct rtl9602c_priv *p)
++{
++	return 0;
++}
++#endif /* !CONFIG_NET_DSA_RTL9602C_PTP */
++
++#if !IS_ENABLED(CONFIG_NET_DSA_RTL9602C_L34)
++/* L3/NAT compiled out: the engine is held off, nothing is routed or translated. */
++static inline void rtl9602c_nat_clear(struct rtl9602c_priv *p)
++{
++	rtl9602c_rmw(p, RTL9602C_L3_GLOBAL_CTRL, RTL9602C_L3_GLOBAL_CTRL_EN, 0);
++}
++static inline void rtl9602c_l34_init(struct rtl9602c_priv *p)
++{
++}
++static inline void rtl9602c_l34_fini(struct rtl9602c_priv *p)
++{
++}
++static inline void rtl9602c_l34_notifiers_register(struct rtl9602c_priv *p)
++{
++}
++static inline void rtl9602c_l34_notifiers_unregister(struct rtl9602c_priv *p)
++{
++}
++#endif /* !CONFIG_NET_DSA_RTL9602C_L34 */
++
+ /* The GPON MAC's driver: rtl9602c-pon-host.c and the driver's own files. */
+ int rtl9602c_pon_attach(struct rtl9602c_priv *p);
+ void rtl9602c_pon_detach(struct rtl9602c_priv *p);

@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One-shot boot sequence for the odi-oss switch/GPON stack. It runs in the
+# background so procd, network and LuCI are not held up by a slow i2c or
+# GPON verb. It starts omcid itself after gpondrv/gpondev, then waits for
+# the redirect type 1 registration before gponact.
+START=90
+
+boot() {
+	/usr/sbin/odi-pon-boot >/dev/null 2>&1 &
+}

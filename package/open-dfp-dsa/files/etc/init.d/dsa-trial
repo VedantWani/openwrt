@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-trial: count this boot, enter safe mode after five short boots, and
+# guard a pending trial (dsa-wdt). See /usr/sbin/dsa-trial.
+#
+# START=20 is the earliest point after /var/config is mounted (odi-config
+# already needs it at S19). It runs before dsa-vlan-mode (S21), which skips its
+# work in safe mode, and before dsa-pon-boot (S92) and omcid (S91), which
+# skip PON in safe mode. Nothing here blocks boot: dsa-trial boot returns at
+# once, and the confirm wait runs detached.
+START=20
+
+boot() {
+	[ -x /usr/sbin/dsa-trial ] || return 0
+	/usr/sbin/dsa-trial boot 2>/dev/null
+	return 0
+}

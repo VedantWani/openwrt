@@ -1,0 +1,11 @@
+--- a/drivers/net/ethernet/odi/odi_wdt.h
++++ b/drivers/net/ethernet/odi/odi_wdt.h
+@@ -90,7 +90,7 @@
+ #define ODI_WDT_HEARTBEAT_INTERVAL_S	600U
+ #define ODI_WDT_STALL_THRESHOLD_S	15U
+ #define ODI_WDT_STALL_MAX_REPORTS	3U
+-#define ODI_WDT_USERLAND_DEADLINE_S	120U
++#define ODI_WDT_USERLAND_DEADLINE_S	300U
+ 
+ /* ---- Per-client ping deadlines (docs/SETTINGS.md, "Watchdog rules") ------
+  *

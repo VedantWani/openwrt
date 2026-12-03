@@ -1,0 +1,593 @@
+# ODI DFP-34X-2C2 (RTL9602C / RTL8686, RLX5281) -- kernel 6.18 seed config.
+# Not a full .config: a fragment olddefconfig completes (kernel/build.sh
+# KVER=6.18). Size-minimised (-Os, DCE, SLUB_TINY, no io_uring/INET_DIAG,
+# PROC_SYSCTL kept, SquashFS with BLOCK+MISC_FILESYSTEMS, JFFS2, MTD,
+# 8250, devtmpfs, IPv4, bridge, 8021q, no modules), board selects per
+# arch/mips/Kconfig MACH_RTL8686 entry (CPU is CPU_R3000).
+
+# Board / CPU
+CONFIG_MACH_RTL8686=y
+CONFIG_CPU_R3000=y
+CONFIG_32BIT=y
+CONFIG_CPU_BIG_ENDIAN=y
+CONFIG_RTL8686_UART0=y
+CONFIG_RTL8686_NOR=y
+CONFIG_HZ_250=y
+# High-resolution timers: TIMER0 has a counter-mode oneshot (time.c), and
+# the TIMER1 clocksource is continuous, which the tick core needs. The tick
+# stays periodic (HZ_PERIODIC): the idle sleep in board.c enables
+# interrupts just before the sleep instruction, so an interrupt that lands
+# in between is only noticed at the next wake-up, and the periodic tick
+# bounds that at 4 ms. Tickless idle measured no gain anyway (docs/KERNEL.md).
+CONFIG_HZ_PERIODIC=y
+CONFIG_HIGH_RES_TIMERS=y
+
+# Size (-Os, DCE, tiny slab, no modules)
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
+CONFIG_EXPERT=y
+CONFIG_SLUB_TINY=y
+# CONFIG_IO_URING is not set
+# CONFIG_INET_DIAG is not set
+# CONFIG_MODULES is not set
+CONFIG_PROC_SYSCTL=y
+# CONFIG_IKCONFIG is not set
+# DEBUG_KERNEL is not set here: EXPERT selects it, so it is on whatever the
+# seed says. It only opens the debug menus; each option under it is chosen
+# on its own below.
+# CONFIG_KALLSYMS is not set
+# printk ring: 6.18 sizes its descriptor metadata off this too (the default
+# 17 cost 540 KB); the ramlog console keeps the boot log anyway.
+CONFIG_LOG_BUF_SHIFT=14
+# CONFIG_FTRACE is not set
+# SysV IPC: omcid creates its CLI message queue with msgget ("no cli queue
+# (-89)" = ENOSYS without it, isp1 618y) and omcicli talks to it there.
+CONFIG_SYSVIPC=y
+# CONFIG_POSIX_MQUEUE is not set
+
+# Console / init. U-Boot passes the real command line in argv, built per
+# boot slot; our board code's prom_init copies it. CONFIG_CMDLINE is the
+# slot-0 line and only a fallback: BUILTIN_EXTEND puts it FIRST and the
+# bootloader arguments after it, so the per-slot root= and mtdparts=
+# win (the last occurrence of each is the one used). The default
+# FROM_BOOTLOADER appends the built-in line after the bootloader one,
+# which made the slot-0 root= win on a slot-1 boot (isp1 trial 618o).
+# The mtdparts= device name is "rtk_spi_nor_mtd", matching
+# drivers/mtd/devices/rtl8686-spiflash.c's map name.
+# print-fatal-signals=1 (mainline, no code): a process killed by a
+# core-dump signal (SIGSEGV, SIGBUS, SIGILL, ...) prints its registers
+# (epc, ra, Status, Cause, BadVA) to the console and so to the ramlog.
+# Without it a dying init leaves only "Attempted to kill init!".
+# panic=10 (mainline): after a panic, restart 10 s later through the
+# watchdog restart handler (odi_wdt.c) instead of waiting for the
+# userland watchdog deadline, about 44 s. 10 s leaves the panic trace time
+# to reach the ramlog. Without it the default is to wait.
+# sysctl.* (mainline, no code): the hardening sysctls, set by the kernel
+# itself before init runs, on every boot and whatever U-Boot passes, since
+# the built-in line always goes first. kptr_restrict=2 prints every %pK
+# pointer (the socket addresses in /proc/net, for one) as zeros, root
+# included; the four fs.protected_* refuse to follow a symlink, link a
+# file, or open a FIFO or regular file for writing in a sticky world-writable
+# directory such as /tmp when it belongs to another user. All root today, so
+# the last four bite only once a daemon runs as another user.
+# docs/KERNEL.md, "Hardening".
+CONFIG_MIPS_CMDLINE_BUILTIN_EXTEND=y
+CONFIG_CMDLINE_BOOL=y
+CONFIG_CMDLINE="console=ttyS0,115200 root=31:5 mtdparts=rtk_spi_nor_mtd:256K(boot),8K(env),8K(env2),240K(config),1328K(k0)ro,2512K(r0)ro,1328K(k1),2512K(r1),4K@0ro,4K@0ro,4K@0ro,4K@0ro,1328K@512K(linux),2512K@1840K(rootfs) print-fatal-signals=1 panic=10 sysctl.kernel.kptr_restrict=2 sysctl.fs.protected_symlinks=1 sysctl.fs.protected_hardlinks=1 sysctl.fs.protected_fifos=1 sysctl.fs.protected_regular=1"
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+
+# Storage / filesystems. No MTD_CFI/MTD_JEDECPROBE/MTD_MAP_BANK_WIDTH_* --
+# this board's flash is driven by the SoC SPI controller
+# (drivers/mtd/devices/rtl8686-spiflash.c), not a memory-mapped
+# CFI-compliant chip, so both CFI symbols stay off.
+CONFIG_MTD=y
+# cmdlinepart parser for the mtdparts= above -- also selected by
+# arch/mips/rtl8686/Kconfig's RTL8686_NOR, named here too since it is
+# what makes the CONFIG_CMDLINE mtdparts= above actually partition the
+# flash rather than sit unused.
+CONFIG_MTD_CMDLINE_PARTS=y
+# mtdblock: root= names block major 31 (31:5 slot 0, 31:7 slot 1). Without
+# it the root mount finds no block device at all (isp1 trial 618n,
+# "Cannot open root device 31:5 ... error -6", empty partition list).
+CONFIG_MTD_BLOCK=y
+CONFIG_JFFS2_FS=y
+# The shared config partition was written by the stock/odi-oss kernels with
+# zlib nodes; without this the OpenWrt mount fails to read them (jffs2:
+# compression type 0x06 not available) and its GC thread aborts.
+CONFIG_JFFS2_ZLIB=y
+# Without these two, mount -t tmpfs falls through to mm/shmem.c's
+# !CONFIG_SHMEM stub (ramfs_get_sb): it mounts, but rejects size= with
+# EINVAL, so a capped /var or /var/tmp mount fails, /var stays whatever
+# squashfs shipped (read-only), and nothing under it -- config partition,
+# /var/log -- can be created. Confirmed on a stick (root cause, v1.0.2
+# through v1.0.4-rc1: no management network, /var read-only).
+CONFIG_SHMEM=y
+CONFIG_TMPFS=y
+CONFIG_BLOCK=y
+CONFIG_MISC_FILESYSTEMS=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+# squashfs keeps one data cache and SQUASHFS_FRAGMENT_CACHE_SIZE fragment
+# caches of one block each, unreclaimable: with the 1 MB blocks of our
+# rootfs that was 4 MB of slab on 6.18 (isp1 618z, Slab 7.7 MB, MemAvailable
+# 4.3 MB). FILE_DIRECT decompresses into the page cache (no data cache),
+# one fragment cache is enough on a single-core read-mostly root.
+CONFIG_SQUASHFS_FILE_DIRECT=y
+# FRAGMENT_CACHE_SIZE is only settable under SQUASHFS_EMBEDDED.
+CONFIG_SQUASHFS_EMBEDDED=y
+CONFIG_SQUASHFS_FRAGMENT_CACHE_SIZE=1
+CONFIG_XZ_DEC=y
+
+# Serial
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+# CONFIG_SERIAL_8250_PCI is not set
+CONFIG_SERIAL_8250_NR_UARTS=1
+CONFIG_SERIAL_8250_RUNTIME_UARTS=1
+
+# Networking: IPv4, bridge, 802.1q -- no IPv6, matching production
+CONFIG_NET=y
+CONFIG_INET=y
+# AF_PACKET: busybox arping (rcS confirms reachability to the watchdog
+# with it) and udhcpc. AF_UNIX: syslog and every local socket userland
+# expects. Missing here, trial 618x had arping exit 1 and never confirmed.
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+# CONFIG_IPV6 is not set
+CONFIG_BRIDGE=y
+# netifd always sends the bridge mcast/vlan attributes; without these two the
+# kernel returns EOPNOTSUPP and br0 is never created (found in the QEMU boot test).
+CONFIG_BRIDGE_VLAN_FILTERING=y
+CONFIG_VLAN_8021Q=y
+
+# odi-oss drivers (kernel/618/patches/0005-odi-drivers.patch hooks them
+# into drivers/net/ethernet). NETDEVICES has no "default y" of its own, and
+# without it the whole drivers/net/ethernet/ subtree, every ODI_* symbol
+# included, is invisible to olddefconfig and silently dropped.
+CONFIG_NETDEVICES=y
+CONFIG_ETHERNET=y
+
+CONFIG_ODI_NIC=y
+CONFIG_ODI_SWITCH=y
+CONFIG_ODI_WDT=y
+CONFIG_ODI_HWMON=y
+
+# The optics I2C port as i2c-0 (odi_i2c_adapter.c, selected by ODI_SWITCH),
+# and /dev/i2c-0 for busybox i2cget/i2cdump/i2cset. Nothing else: no
+# legacy /proc compat, no bit-banging or SMBus helper modules.
+CONFIG_I2C=y
+CONFIG_I2C_CHARDEV=y
+# CONFIG_I2C_COMPAT is not set
+# CONFIG_I2C_HELPER_AUTO is not set
+# With I2C on, the PS/2 mouse driver adds an SMBus companion for Synaptics
+# touchpads by default; nothing here has one.
+# CONFIG_MOUSE_PS2_SYNAPTICS_SMBUS is not set
+
+# Kernel config diet (2026-09-24): every symbol turned off below gates a
+# syscall or /proc feature nothing in this userland reaches. Evidence for
+# each is a mips-linux-uclibc-objdump -d over every rootfs ELF (busybox,
+# dropbearmulti, ip, bridge, diag, nv, confd, metricsd, omcid, omcli,
+# omcicap, omciprobe) checked for a `li v0,N` (o32 syscall-number load --
+# arch/mips/kernel/syscalls/syscall_o32.tbl's number PLUS 4000, the o32
+# __NR_Linux base every raw syscall on this ABI actually uses -- a copied
+# generic-Linux constant is silently wrong here, same trap class as the
+# swapped socket constants and the EIDRM mismatch this tree already knows
+# about) immediately before a `syscall` instruction for
+# the number named -- a static binary carries the libc wrapper only if
+# something calls it, so no hit means unreachable, not just unobserved.
+# Shell scripts under rootfs/skeleton and the built etc/ were also grepped
+# for the userspace tool that would need each one. Three of these ARE
+# compiled into a shipped ELF but never reached by anything this rootfs
+# actually runs, noted where that applies rather than claimed unreachable.
+# Kept, explicitly not touched here: CONFIG_MULTIUSER (dropbear needs basic
+# uid/gid + capability plumbing even for a root-only login). Already off
+# by default and left alone: SYSFS_SYSCALL, PRINTK_TIME, KCMP, XFRM,
+# IP_MULTICAST, IP_ADVANCED_ROUTER, NETFILTER -- no seed line ever turned
+# them on, so there is nothing to remove and no saving to measure. Kept ON,
+# despite first being flagged as a candidate, because a syscall-number scan
+# cannot clear it (FILE_LOCKING) or because the scan itself first missed a
+# real caller (POSIX_TIMERS) -- see each below.
+
+# io_setup/io_submit/io_getevents/io_cancel/io_destroy (241-245): unreachable
+# in every rootfs ELF.
+# CONFIG_AIO is not set
+
+# inotify_init/_add_watch/_rm_watch (284,285,286) are unreachable everywhere;
+# inotify_init1 (329) IS compiled into ip (iproute2's ipnetns.c, for `ip
+# netns monitor`), but this rootfs never runs `ip netns` anything -- rcS and
+# every script here call only `ip -s link`. busybox's own .config already
+# has CONFIG_INOTIFYD unset.
+CONFIG_INOTIFY_USER=y
+
+# Kept on: busybox (the flock applet) and ip (iproute2's netns locking) both
+# reach flock (o32 4143), and fcntl record locks (F_SETLK, fs/locks.o)
+# cannot be ruled out by a syscall-number scan at all, since the lock
+# command is an argument, not a separate syscall number.
+CONFIG_FILE_LOCKING=y
+
+# name_to_handle_at/open_by_handle_at (339,340) ARE compiled into ip
+# (iproute2 lib/fs.c's cgroup2 helpers), but nothing here ever asks for a
+# cgroup2 path -- this kernel has no cgroup filesystem mounted or built.
+# CONFIG_FHANDLE is not set
+
+# signalfd/signalfd4 (317,324): unreachable in every ELF.
+CONFIG_SIGNALFD=y
+
+# timerfd_create/gettime/settime (321-323): unreachable in every ELF.
+CONFIG_TIMERFD=y
+
+# eventfd/eventfd2 (319,325): unreachable in every ELF.
+CONFIG_EVENTFD=y
+
+# Kept on: on 6.18 this symbol also builds kernel/time/itimer.c, so with it
+# off alarm (o32 4027) and setitimer (4104) return ENOSYS, and busybox
+# reaches both (arping, ping and timeout time out with them).
+CONFIG_POSIX_TIMERS=y
+
+# fadvise64 (254) is unreachable everywhere. madvise (218) IS compiled into
+# busybox (its yescrypt password-hash code calls it), but /etc/passwd here
+# is `openssl passwd -1` ($1$, MD5-crypt -- image/build.sh), never yescrypt,
+# so that code path never runs.
+# CONFIG_ADVISE_SYSCALLS is not set
+
+# rseq (367, selects MEMBARRIER) and membarrier (358): neither is reachable in
+# any ELF; uClibc-ng does not self-register rseq the way glibc/musl can.
+# CONFIG_RSEQ is not set
+# CONFIG_MEMBARRIER is not set
+
+# process_vm_readv/writev (345,346): unreachable in every ELF.
+# CONFIG_CROSS_MEMORY_ATTACH is not set
+
+# /proc/pid/{pagemap,smaps,clear_refs}: no script or our own src/ source
+# references any of the three.
+# CONFIG_PROC_PAGE_MONITOR is not set
+
+# Core dumps (also drops ELF_CORE, which depends on this): no core_pattern
+# reference anywhere in the tree, and the crash register dump we actually
+# rely on (print-fatal-signals=1 on CONFIG_CMDLINE above, into the ramlog)
+# is a separate mainline feature untouched by this.
+# CONFIG_COREDUMP is not set
+
+# Kept on (maintainer decision, 2026-09-24): the /proc/vmstat event
+# counters (pgfault, pgmajfault, allocstall, reclaim) are the memory
+# pressure signal the exporter is expected to read; unused today. About
+# 1.4 KB of uImage.
+CONFIG_VM_EVENT_COUNTERS=y
+
+# ethtool netlink uAPI: no ethtool binary ships, and metricsd reads SFP/link
+# state through our own /dev/odi_sw and /proc files, never an ethtool
+# ioctl or the netlink family this gates.
+# CONFIG_ETHTOOL_NETLINK is not set
+
+# Swap: this device boots from flash with no block device to swap to: no
+# swapon/mkswap anywhere in the tree, and the seed above never set a swap
+# suboption in the first place.
+# CONFIG_SWAP is not set
+
+# Firmware loader, for the register-replay tables the odi drivers load
+# from /lib/firmware/odi/ (ODI_SWITCH selects FW_LOADER; it was already on
+# by default). Plain filesystem lookup only: no sysfs/user-helper fallback,
+# no compressed firmware (squashfs already compresses them), no upload
+# interface, and no suspend-time firmware cache -- nothing here suspends,
+# and the tables are released as soon as they are applied.
+CONFIG_FW_LOADER=y
+# CONFIG_FW_LOADER_USER_HELPER is not set
+# CONFIG_FW_LOADER_COMPRESS is not set
+# CONFIG_FW_UPLOAD is not set
+# CONFIG_FW_CACHE is not set
+
+CONFIG_ODI_RAMLOG=y
+
+# Lockup detectors: a task stuck in D state or a CPU spinning in the kernel
+# for 30 s gets its stack printed, which the ramlog keeps (the rare stall
+# after init starts, 2 in 13 boots, left no other trace).
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30
+CONFIG_SOFTLOCKUP_DETECTOR=y
+
+# Early-boot breadcrumbs (all in our own files, arch/mips/rtl8686 and
+# mach-rtl8686): tag/step markers in the ramlog pages from kernel_entry
+# on, read back from the stock firmware after a failed trial boot. On by
+# default while the rare boot stall is open.
+# CONFIG_ODI_EARLY_CRUMBS is not set
+
+# Config diet, second pass (the first, above, was about syscalls). The uImage
+# was 1310849 bytes, 96% of the 1359872-byte kernel partition, and the loader
+# unpacks it before the kernel runs. Every symbol turned off below builds code
+# for hardware this board does not have, or for an interface nothing in the
+# image reaches. Evidence is the same as above: every ELF in the rootfs scanned
+# for the syscalls (objdump, o32 numbers), the scripts and our own sources
+# grepped for the /proc, /sys and /dev paths and sockets they use. The
+# per-option sizes are in docs/KERNEL.md ("The config").
+
+# No VT, no keyboard, no mouse, no HID: the board has a UART and no input
+# device of any kind. The console is the 8250 on ttyS0, which needs none of
+# these (VT_CONSOLE is the screen console). Nothing opens /dev/tty0..63; the
+# only tty nodes the image makes are /dev/console, /dev/tty and ttyS0/1.
+# CONFIG_INPUT also covers the PS/2 mouse and AT keyboard drivers that default
+# to on, and I2C_HID (I2C itself stays: the optics port is i2c-0).
+# CONFIG_VT is not set
+# CONFIG_INPUT is not set
+# CONFIG_SERIO is not set
+# CONFIG_HID_SUPPORT is not set
+
+# TIOCSTI (inject input into a tty) and tty line disciplines loaded on demand:
+# no tool here uses TIOCSTI, and N_TTY, the only discipline in use, is built
+# in. The legacy BSD ptys stay on: rcS makes their nodes (tested).
+# CONFIG_LEGACY_TIOCSTI is not set
+# CONFIG_LDISC_AUTOLOAD is not set
+
+# Hardware random generators, PTP clocks, PPS and NVMEM providers: no driver
+# in this tree registers with any of them, so the cores only add /sys/class
+# entries. The kernel pool is fed by the CPU and by the timer; the image reads
+# /dev/urandom and getrandom(). hwmon is the exception: ODI_HWMON registers
+# the SoC die temperature with it (odi_hwmon.c) and selects it.
+# CONFIG_HW_RANDOM is not set
+# CONFIG_PTP_1588_CLOCK is not set
+# CONFIG_PPS is not set
+# CONFIG_NVMEM is not set
+
+# Block layer: the only block device is mtdblock, which backs the squashfs
+# root and has nothing to reorder (no elevator is the "none" scheduler, which
+# still merges). No partition table is ever read off an mtdblock device, and the
+# autoload only loads modules, of which there are none.
+# CONFIG_MQ_IOSCHED_DEADLINE is not set
+# CONFIG_MQ_IOSCHED_KYBER is not set
+CONFIG_PARTITION_ADVANCED=y
+# CONFIG_MSDOS_PARTITION is not set
+# CONFIG_EFI_PARTITION is not set
+# CONFIG_BLOCK_LEGACY_AUTOLOAD is not set
+
+# Suspend and power management: nothing suspends (no wake source, no
+# /sys/power user, the board never sleeps beyond the idle instruction), and
+# the drivers here have no power-management callbacks. Reboot, restart and
+# power-off live in kernel/reboot.c and are not affected.
+# CONFIG_SUSPEND is not set
+# CONFIG_PM is not set
+
+# seccomp: no ELF loads the seccomp syscall number (4352) and none carries the
+# string "seccomp" (busybox and dropbear call prctl, but never to install a
+# filter), so nothing in the image can set one.
+# CONFIG_SECCOMP is not set
+
+# epoll: no ELF loads an epoll syscall number (4248-4250, 4313, 4326, 4441)
+# or carries an epoll_ symbol. sgetmask/ssetmask and cachestat (4068, 4069,
+# 4451) are unreachable too. dnotify is fcntl F_NOTIFY, which nothing issues
+# (inotify is already off above).
+# CONFIG_DNOTIFY is not set
+CONFIG_EPOLL=y
+# CONFIG_SGETMASK_SYSCALL is not set
+# CONFIG_CACHESTAT_SYSCALL is not set
+
+# The floating point emulator. The RLX5281 has no FPU, and every ELF in the
+# rootfs is soft-float (readelf -A: "Soft float") with no coprocessor-1
+# instruction in its code (objdump, all 13 ELFs), so the emulator was dead
+# weight. A cop1 instruction now raises SIGILL instead of being emulated;
+# isa-audit (packages/isa-audit.sh, run on every ELF the build ships) already
+# fails on floating point, and our gcc defaults to -msoft-float.
+# CONFIG_MIPS_FP_SUPPORT is not set
+
+# Network tuning nothing reads: byte queue limits (the /sys/class/net/*/queues
+# knobs) and busy polling (SO_BUSY_POLL, net.core.busy_poll).
+# CONFIG_BQL is not set
+# CONFIG_NET_RX_BUSY_POLL is not set
+
+# The rootfs is squashfs with xz and no BCJ filter (image/build.sh: -comp xz,
+# no -Xbcj), and no zlib squashfs block either. zlib itself stays for jffs2.
+# CONFIG_SQUASHFS_ZLIB is not set
+# CONFIG_XZ_DEC_X86 is not set
+# CONFIG_XZ_DEC_POWERPC is not set
+# CONFIG_XZ_DEC_ARM is not set
+# CONFIG_XZ_DEC_ARMTHUMB is not set
+# CONFIG_XZ_DEC_ARM64 is not set
+# CONFIG_XZ_DEC_SPARC is not set
+# CONFIG_XZ_DEC_RISCV is not set
+
+# No wireless: the vendor menus were on by default and select nothing.
+# CONFIG_WLAN is not set
+# CONFIG_WIRELESS is not set
+
+# Hardening. docs/KERNEL.md ("Hardening") has the whole matrix: what this
+# arch and toolchain support, the uImage bytes each option costs (measured,
+# one option at a time on this config) and why the rest stay off.
+# tools/check-kernel-hardening.sh fails make lint when a line below is
+# missing here, and kernel/build.sh when one did not survive olddefconfig.
+#
+# Already on by default before this section, now stated: the strong stack
+# protector (25,060 bytes against none; the canary is per task and is copied
+# into __stack_chk_guard on every context switch, r2300_switch.S, so it works
+# without SMP) and zeroing every stack variable at function entry (7,686).
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_INIT_STACK_ALL_ZERO=y
+# Bounds checks on the str*/mem* calls whose object size the compiler knows
+# (4,940 bytes; no new warning from our drivers, no trap instruction).
+CONFIG_FORTIFY_SOURCE=y
+# copy_to_user/copy_from_user refuse a copy that crosses a slab object, a
+# stack frame or kernel text (2,127 bytes).
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y
+# Zero heap memory on allocation and on free (34 bytes: a static key). The
+# management path is the only traffic through the CPU; the switch forwards
+# the user datapath in hardware. init_on_alloc=0 / init_on_free=0 on the
+# command line turn either off without a rebuild.
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_INIT_ON_FREE_DEFAULT_ON=y
+# Linked-list pointer checks (2,885 bytes), and a BUG rather than a warning
+# when one, or another corruption check, fires (no further bytes).
+CONFIG_LIST_HARDENED=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+# The end-of-stack magic checked on every schedule() (93 bytes). Its
+# DEBUG_KERNEL dependency is already on: EXPERT selects it.
+CONFIG_SCHED_STACK_END_CHECK=y
+# dmesg for CAP_SYSLOG only (no bytes). Everything runs as root today.
+CONFIG_SECURITY_DMESG_RESTRICT=y
+# User address space: brk randomised too (randomize_va_space 2), the widest
+# mmap randomisation 32-bit MIPS allows (15 bits), and nothing mapped below
+# 64 KB (every ELF here is a static executable linked at 0x400000). No bytes.
+# CONFIG_COMPAT_BRK is not set
+CONFIG_ARCH_MMAP_RND_BITS=15
+CONFIG_DEFAULT_MMAP_MIN_ADDR=65536
+# Off, and checked to stay off: interfaces nothing here uses that would widen
+# what a local process can reach in the kernel. MODULES, IO_URING, INET_DIAG,
+# KALLSYMS, LEGACY_TIOCSTI and LDISC_AUTOLOAD are set off above, for size or
+# for want of a user; these default off and stay that way.
+# CONFIG_BPF_SYSCALL is not set
+# CONFIG_PERF_EVENTS is not set
+# CONFIG_USERFAULTFD is not set
+# CONFIG_KEXEC is not set
+# CONFIG_MAGIC_SYSRQ is not set
+# CONFIG_PROC_KCORE is not set
+# CONFIG_DEBUG_FS is not set
+
+# The RLX5281 is R3000-class, not MIPS32. Keep the choice on CPU_R3000.
+# CONFIG_CPU_MIPS32 is not set
+# CONFIG_CPU_MIPS32_R1 is not set
+# CONFIG_CPU_MIPS32_R2 is not set
+# CONFIG_CPU_MIPS32_R5 is not set
+# CONFIG_CPU_MIPS32_R6 is not set
+# CONFIG_CPU_MIPSR1 is not set
+# CONFIG_CPU_MIPSR2 is not set
+# CONFIG_MIPS_CMDLINE_FROM_DTB is not set
+# CONFIG_MIPS_CMDLINE_DTB_EXTEND is not set
+CONFIG_ARCH_FORCE_MAX_ORDER=10
+CONFIG_HZ=250
+# CONFIG_MIPS_FP_SUPPORT is not set
+# CONFIG_MIPS_O32_FP64_SUPPORT is not set
+CONFIG_CPU_NEEDS_NO_SMARTMIPS_OR_MICROMIPS=y
+# CONFIG_MIPS_CMDLINE_FROM_BOOTLOADER is not set
+
+# 6.18.64 cmdlinepart.c calls of_read_number unconditionally. A local
+# helper patch (patches-6.18/101-...) replaces it, so OF stays off: this
+# board has no device tree and the OF core is dead weight.
+# CONFIG_OF is not set
+# CONFIG_OF_PARTITION is not set
+# CONFIG_OF_RESERVED_MEM is not set
+# CONFIG_OF_OVERLAY is not set
+
+# ---------------------------------------------------------------------------
+# Kernel diet: drop OpenWrt generic features this board does not use.
+# Keep: NET/INET/PACKET/UNIX, BRIDGE, VLAN_8021Q, MTD, JFFS2, SquashFS/XZ,
+# 8250 serial, devtmpfs/tmpfs, I2C, HWMON, watchdog, ODI_NIC/SWITCH/WDT,
+# CRC32/FW_LOADER/SYSVIPC. This is what takes the 2.0 MiB image toward the
+# stock 1.3 MiB k0/k1 slot.
+# ---------------------------------------------------------------------------
+# CONFIG_IPV6 is not set
+# CONFIG_ISDN is not set
+# CONFIG_BPF is not set
+# CONFIG_CGROUPS is not set
+# CONFIG_NAMESPACES is not set
+# CONFIG_SECCOMP is not set
+# CONFIG_KEYS is not set
+# CONFIG_CRYPTO is not set
+# CONFIG_DEBUG_KERNEL is not set
+# CONFIG_KALLSYMS is not set
+# CONFIG_KALLSYMS_UNCOMPRESSED is not set
+# CONFIG_DEBUG_FS is not set
+# BPF_JIT selects BPF even when BPF is disabled; the generic config sets it.
+# CONFIG_BPF_JIT is not set
+# CONFIG_BPF_JIT_ALWAYS_ON is not set
+# CONFIG_BPF_JIT_DEFAULT_ON is not set
+# Crypto is pulled in by generic OpenWrt but nothing on this stick uses kernel
+# crypto; CRC32 stays (ODI_SWITCH needs it). These disables keep the core and
+# the AES/GCM/CCM suites out of the image.
+# CONFIG_CRYPTO_MANAGER is not set
+# CONFIG_CRYPTO_MANAGER2 is not set
+# CONFIG_CRYPTO_ALGAPI is not set
+# CONFIG_CRYPTO_ALGAPI2 is not set
+# CONFIG_CRYPTO_AEAD is not set
+# CONFIG_CRYPTO_AEAD2 is not set
+# CONFIG_CRYPTO_SKCIPHER is not set
+# CONFIG_CRYPTO_SKCIPHER2 is not set
+# CONFIG_CRYPTO_HASH is not set
+# CONFIG_CRYPTO_HASH2 is not set
+# CONFIG_CRYPTO_RNG2 is not set
+# CONFIG_CRYPTO_AKCIPHER2 is not set
+# CONFIG_CRYPTO_KPP2 is not set
+# CONFIG_CRYPTO_ACOMP2 is not set
+# CONFIG_CRYPTO_NULL is not set
+# CONFIG_CRYPTO_AES is not set
+# CONFIG_CRYPTO_CTR is not set
+# CONFIG_CRYPTO_ECB is not set
+# CONFIG_CRYPTO_CCM is not set
+# CONFIG_CRYPTO_GCM is not set
+# CONFIG_CRYPTO_GHASH is not set
+# CONFIG_CRYPTO_LIB_AES is not set
+# CONFIG_CRYPTO_LIB_ARC4 is not set
+# CONFIG_CRYPTO_LIB_GF128MUL is not set
+# CONFIG_CRYPTO_LIB_SHA256 is not set
+# CONFIG_CRYPTO_LIB_UTILS is not set
+
+# Debug information: the generic config selects the DWARF "toolchain default"
+# choice, which selects DEBUG_INFO and pulls DEBUG_KERNEL back on. Force the
+# "none" choice and disable the DWARF options.
+# CONFIG_DEBUG_INFO is not set
+CONFIG_DEBUG_INFO_NONE=y
+# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+# CONFIG_DEBUG_INFO_DWARF4 is not set
+# CONFIG_DEBUG_INFO_DWARF5 is not set
+# CONFIG_DEBUG_INFO_COMPRESSED_NONE is not set
+# CONFIG_DEBUG_INFO_REDUCED is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_BTF_MODULES is not set
+# CONFIG_DEBUG_INFO_SPLIT is not set
+
+# Networking code this stick does not use.
+# CONFIG_MPTCP is not set
+# CONFIG_NET_DSA is not set
+# CONFIG_NET_SCHED is not set
+# CONFIG_NET_CLS is not set
+# CONFIG_NET_CLS_ACT is not set
+# CONFIG_NET_ACT is not set
+# CONFIG_NET_EMATCH is not set
+# CONFIG_NET_IPIP is not set
+# CONFIG_NET_IPGRE is not set
+# CONFIG_NET_IPGRE_DEMUX is not set
+# CONFIG_NET_UDP_TUNNEL is not set
+# CONFIG_NET_FOU is not set
+# CONFIG_VXLAN is not set
+# CONFIG_GENEVE is not set
+# CONFIG_IP_MULTICAST is not set
+# CONFIG_IP_MULTIPLE_TABLES is not set
+# CONFIG_IP_MROUTE is not set
+# CONFIG_IP_MROUTE_MULTIPLE_TABLES is not set
+# CONFIG_IP_PIMSM_V1 is not set
+# CONFIG_IP_PIMSM_V2 is not set
+CONFIG_BRIDGE_IGMP_SNOOPING=y
+# CONFIG_INET_DIAG is not set
+# CONFIG_PACKET_DIAG is not set
+# CONFIG_UNIX_DIAG is not set
+# CONFIG_NETLINK_DIAG is not set
+# CONFIG_XFRM is not set
+# CONFIG_XFRM_USER is not set
+# CONFIG_INET_ESP is not set
+# CONFIG_INET_AH is not set
+
+# Only the board's own SPI-NOR driver is used; the generic CFI/NAND/SPI-NOR
+# stack and its maps are off.
+# CONFIG_MTD_CFI is not set
+# CONFIG_MTD_JEDECPROBE is not set
+# CONFIG_MTD_NAND is not set
+# CONFIG_MTD_UBI is not set
+# CONFIG_MTD_SPI_NOR is not set
+# CONFIG_MTD_RAM is not set
+# CONFIG_MTD_ROM is not set
+# CONFIG_MTD_PHRAM is not set
+# CONFIG_MTD_SLRAM is not set
+
+# Peripherals / debug code not used by this board.
+# CONFIG_GPIOLIB is not set
+# CONFIG_GPIO_CDEV is not set
+# CONFIG_GPIO_GENERIC is not set
+# CONFIG_ODI_HWMON is not set
+# CONFIG_HWMON is not set
+# CONFIG_NET_SWITCHDEV is not set
+# CONFIG_HARDENED_USERCOPY is not set
+# CONFIG_INIT_ON_ALLOC_DEFAULT_ON is not set
+# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set
+# CONFIG_FORTIFY_SOURCE is not set
+# CONFIG_LIST_HARDENED is not set
+# CONFIG_BUG_ON_DATA_CORRUPTION is not set
+# CONFIG_SCHED_STACK_END_CHECK is not set
+# CONFIG_SECURITY_DMESG_RESTRICT is not set

@@ -1,0 +1,225 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-pon-boot -- the PON half of the odi-oss boot (rcS.pon + rcs-lib.sh),
+# adapted to the OpenWrt port. The switch SDK steps and the host SerDes mode
+# are NOT here: /etc/init.d/odi-switch (odi-switch-boot) runs them before the
+# network, exactly as odi-oss rcS does. This script assumes /var/config is
+# mounted and seeded (odi-config, S19) and runs in the background from
+# /etc/init.d/odi-pon (S90); it starts omcid itself, after gpondrv/gpondev,
+# so the redirect table those verbs clear is not raced.
+#
+# /var/config/openwrt-pon.off (odi-oss ignores it) skips every PON step and
+# omcid, so the OpenWrt network and UI can be tried without touching the PON.
+set -u
+
+CS=${CS:-/var/config/lastgood.xml}
+HS=${HS:-/var/config/lastgood_hs.xml}
+ODI_INIT=${ODI_INIT:-/proc/odi_init}
+ODI_OMCI=${ODI_OMCI:-/proc/odi_omci}
+ODI_GPON_STATUS=${ODI_GPON_STATUS:-/proc/odi_gpon/status}
+ODI_WDT=${ODI_WDT:-/proc/odi_wdt}
+ODI_CONF=${ODI_CONF:-/var/config/odi.conf}
+LOG=${LOG:-/var/log/odi-pon.log}
+KMSG=${KMSG:-/dev/kmsg}
+MODULES_OFF=${MODULES_OFF:-/var/config/modules.off}
+PON_OFF_FLAG=${PON_OFF_FLAG:-/var/config/openwrt-pon.off}
+SAFE_FLAG=${SAFE_FLAG:-/var/run/safe-mode}
+HOST_AUTONEG_SH=${HOST_AUTONEG_SH:-/etc/scripts/host-autoneg.sh}
+OMCID_INIT=${OMCID_INIT:-/etc/init.d/omcid}
+START_OMCID_FLAG=${START_OMCID_FLAG:-/var/run/odi-pon.start-omcid}
+BR=${BR:-br0}
+ADDR_WAIT_S=${ADDR_WAIT_S:-60}
+SLEEP=${SLEEP:-sleep}
+
+# Busybox pidof matches any command line that carries "omcid" (an init script
+# run, or a caller's arguments), so it cannot answer "is the daemon running".
+# Only the process name does.
+omcid_running() {
+	local d
+	for d in /proc/[0-9]*; do
+		[ "$(readlink "$d/exe" 2>/dev/null)" = /bin/omcid ] && return 0
+	done
+	return 1
+}
+
+log() {
+	echo "odi-pon: $*" >> "$LOG" 2>/dev/null || true
+	echo "odi-pon: $*" > "$KMSG" 2>/dev/null || true
+}
+
+# Value of Name="KEY" in an odi-oss XML store, entities decoded as the
+# driver expects them.
+cs_value() {
+	sed -n "s/.*Name=\"$2\" Value=\"\([^\"]*\)\".*/\1/p" "$1" 2>/dev/null | head -n 1 |
+		sed -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&lt;/</g' \
+		    -e 's/&gt;/>/g' -e 's/&amp;/\&/g'
+}
+
+store_sn() {
+	cs_value "${HS}" GPON_SN
+}
+
+# One verb into a driver proc file: odi-oss write_proc_bounded. The write runs
+# in a child so timeout(1) can reach it.
+write_proc() {
+	timeout 5 sh -c 'echo "$1" > "$2"' _ "$2" "$1"
+}
+
+step() {
+	log "step $1"
+	if write_proc "$ODI_INIT" "$1"; then
+		log "step $1: ok"
+	else
+		log "step $1: refused"
+	fi
+}
+
+# The management address, up to ADDR_WAIT_S seconds: the box is reachable only
+# when the bridge has one, and a confirmed watchdog on an unreachable box
+# would strand a trial.
+wait_br_addr() {
+	i=0
+	while [ "$i" -lt "$ADDR_WAIT_S" ]; do
+		ip -4 addr show dev "$BR" 2>/dev/null | grep -q 'inet ' && return 0
+		$SLEEP 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+confirm_watchdog() {
+	if wait_br_addr; then
+		echo 1 > "$ODI_WDT/userland_ok" 2>/dev/null || true
+		log "watchdog confirmed ($BR has an address)"
+	else
+		log "no address on $BR after ${ADDR_WAIT_S}s; watchdog not confirmed (a trial reverts)"
+	fi
+}
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+if [ ! -e "$ODI_INIT" ]; then
+	log "no $ODI_INIT; odi drivers are not in this kernel"
+	confirm_watchdog
+	exit 0
+fi
+
+if [ -e "$MODULES_OFF" ] || [ -e /etc/config/modules.off ]; then
+	log "modules.off is set; PON steps and omcid skipped"
+	confirm_watchdog
+	exit 0
+fi
+
+if [ -e "$PON_OFF_FLAG" ]; then
+	log "$PON_OFF_FLAG is set; PON steps and omcid skipped"
+	confirm_watchdog
+	exit 0
+fi
+
+if [ -e "$SAFE_FLAG" ]; then
+	log "$SAFE_FLAG is set; safe-mode boot: PON steps and omcid skipped"
+	confirm_watchdog
+	exit 0
+fi
+
+# odi-config mounts and seeds the store first; be tolerant of ordering.
+i=0
+while [ "$i" -lt 20 ]; do
+	[ -s "$CS" ] && [ -s "$HS" ] && break
+	$SLEEP 1
+	i=$((i + 1))
+done
+[ -s "$CS" ] || log "warning: $CS is missing or empty"
+[ -s "$HS" ] || log "warning: $HS is missing or empty"
+
+# The host-port auto-negotiation after the network, as odi-oss rcS does. It
+# reads HOST_AUTONEG and returns at once unless the key asks otherwise.
+if [ -x "$HOST_AUTONEG_SH" ] || [ -r "$HOST_AUTONEG_SH" ]; then
+	timeout 30 sh "$HOST_AUTONEG_SH" boot >>"$LOG" 2>&1 || log "host-autoneg boot failed"
+fi
+
+# The PON steps in odi-oss order (rcs-lib.sh pon_steps_default): the optics
+# pins first, outside the step list, then i2c, laser, gpon.
+step "optics"
+step "i2c 1"
+step "i2cen 1"
+
+if [ -e /var/config/optics.off ] || [ -e /etc/config/optics.off ]; then
+	log "optics.off is set; laser left off"
+elif grep -q '^ODI_LASER_UNVERIFIED=1$' "$ODI_CONF" 2>/dev/null; then
+	step "laser unverified"
+else
+	step "laser"
+fi
+
+step "gpon"
+step "rxsd"
+step "gpondrv"
+step "gpondev"
+
+switch_ok=0
+if [ -w "$ODI_OMCI" ]; then
+	log "switch_init"
+	if timeout 20 sh -c 'echo switch_init > "$1"' _ "$ODI_OMCI"; then
+		switch_ok=1
+		log "switch_init: ok"
+	else
+		log "switch_init: failed"
+	fi
+else
+	log "no $ODI_OMCI; switch_init skipped"
+fi
+
+# omcid registers redirect type 1 with odi_omci. Start it only after the
+# table-clearing verbs above.
+if omcid_running; then
+	log "omcid already running"
+else
+	: > "$START_OMCID_FLAG" 2>/dev/null || true
+	"$OMCID_INIT" start >/dev/null 2>&1 || log "omcid start failed"
+fi
+
+i=0
+while [ "$i" -lt 10 ]; do
+	grep -q 'type=1 ' "$ODI_OMCI" 2>/dev/null && break
+	$SLEEP 1
+	i=$((i + 1))
+done
+if grep -q 'type=1 ' "$ODI_OMCI" 2>/dev/null; then
+	log "omcid registered after ${i}s"
+	# The client arms its own 60 s deadline at registration and pings it
+	# every 15 s from its main loop. Only register when it actually did.
+	echo "omcid 60" > "$ODI_WDT/register" 2>/dev/null || true
+else
+	log "omcid did not register after 10s; watchdog client not armed"
+fi
+
+sn=$(store_sn)
+if [ -n "$sn" ]; then
+	step "gponsn $sn"
+	pw=$(cs_value "$CS" GPON_PLOAM_PASSWD)
+	if [ -n "$pw" ]; then
+		step "gponpw $pw"
+	else
+		log "no GPON_PLOAM_PASSWD; skipped"
+	fi
+	step "gponact"
+	n=1
+	while [ "$n" -lt 3 ]; do
+		err=$(sed -n 's/^boot_replay failed //p' "$ODI_GPON_STATUS" 2>/dev/null | head -n 1)
+		[ -n "$err" ] || break
+		log "GPON tables not clean ($err), retry $n"
+		$SLEEP 5
+		n=$((n + 1))
+		step "gponact boot"
+	done
+else
+	log "no GPON_SN in the store; PON left down"
+fi
+
+if [ "$switch_ok" = 1 ]; then
+	confirm_watchdog
+else
+	log "switch init failed; watchdog not confirmed (a trial reverts)"
+fi

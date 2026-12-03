@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One-shot: point br0 at the host port of the running stack (S19, before
+# netifd S20). The shared rootfs_data overlay means /etc/config/network is
+# used by both the odi-oss image (eth0.2) and the DSA image (sfp); the worker
+# /usr/sbin/odi-netport picks the one this kernel has and names the device
+# section br0. See that script for the rules.
+START=19
+
+boot() {
+	/usr/sbin/odi-netport
+}

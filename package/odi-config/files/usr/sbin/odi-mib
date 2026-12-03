@@ -1,0 +1,187 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-mib classes     every ME class in the OMCI MIB, with instance counts
+# odi-mib class ID    the instances and attributes of one class (ID 1..65535)
+# odi-mib all         the raw `omcli mib all` lines
+#
+# Backend of the LuCI OMCI database page. Read-only: it only runs `omcli mib`.
+# Each call prints exactly one JSON object, also when omcli fails or times out
+# ("ok":false plus "error"). Output is capped at MIB_MAX bytes so that it stays
+# below the rpcd file.exec output limit; "truncated":true says that it was.
+#
+# omcli output: "CLASS Name ENTITY" starts an instance, "    Attr   value" is
+# an attribute, deeper indented lines are the entries of a table attribute, and
+# a final "N rows" (or "1 row") line marks a complete reply.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+LC_ALL=C
+export LC_ALL
+
+OMCLI=${OMCLI:-/bin/omcli}
+MIB_TIMEOUT=${MIB_TIMEOUT:-30}
+MIB_MAX=${MIB_MAX:-180000}
+
+usage() {
+	echo "usage: odi-mib classes | class <id> | all" >&2
+	exit 2
+}
+
+# mib ARG: the omcli reply, errors included, bounded in time
+mib() {
+	timeout "$MIB_TIMEOUT" "$OMCLI" mib "$1" 2>&1 </dev/null
+}
+
+# Shared awk functions. q(s) is s as a quoted JSON string; bytes outside
+# printable ASCII are written as \u00XX (controls) or "?".
+AWKLIB='
+function setup(   i) {
+	for (i = 32; i < 127; i++) plain[sprintf("%c", i)] = 1
+	for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+}
+function q(s,   i, n, c, out) {
+	if (s ~ /^[A-Za-z0-9 _.,:()-]*$/) return "\"" s "\""
+	n = length(s)
+	out = ""
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\\") out = out "\\\\"
+		else if (c == "\"") out = out "\\\""
+		else if (c in ctl) out = out ctl[c]
+		else if (c in plain) out = out c
+		else out = out "?"
+	}
+	return "\"" out "\""
+}
+function isheader() {
+	return NF == 3 && $0 ~ /^[0-9]/ && $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/
+}
+function isfooter() {
+	return $0 ~ /^[0-9]+ rows?$/
+}
+function status(done, msg) {
+	if (done) return "\"ok\":true,\"error\":null"
+	if (msg == "") msg = "omcli gave no complete reply (timeout or omcid not running)"
+	return "\"ok\":false,\"error\":" q(substr(msg, 1, 200))
+}
+'
+
+classes() {
+	mib all | awk "$AWKLIB"'
+		BEGIN { setup(); n = 0; total = 0; done = 0; err = "" }
+		isheader() {
+			id = $1 + 0
+			if (!(id in count)) { order[++n] = id; name[id] = $2 }
+			count[id]++
+			total++
+			next
+		}
+		isfooter() { done = 1; next }
+		/^ / { next }
+		NF && err == "" { err = $0 }
+		END {
+			printf "{%s,\"class_count\":%d,\"instance_count\":%d,\"classes\":[", status(done, err), n, total
+			for (i = 1; i <= n; i++) {
+				id = order[i]
+				printf "%s{\"id\":%d,\"name\":%s,\"instances\":%d}", (i > 1 ? "," : ""), id, q(name[id]), count[id]
+			}
+			printf "]}\n"
+		}'
+}
+
+# class ID: {"instances":[{"entity":N,"attributes":[[name,value],
+# [name,value,[table row,...]]]}],...}. Whole instances are dropped once the
+# size cap is reached.
+oneclass() {
+	mib "$1" | awk -v id="$1" -v max="$MIB_MAX" "$AWKLIB"'
+		function endattr() {
+			if (aname == "") return
+			inst = inst (na++ ? "," : "") "[" q(aname) "," q(aval)
+			if (nr) inst = inst ",[" rows "]"
+			inst = inst "]"
+			aname = ""
+		}
+		function endinst() {
+			if (inst == "") return
+			endattr()
+			inst = inst "]}"
+			if (!cut && used + length(inst) < max) {
+				printf "%s%s", (shown++ ? "," : ""), inst
+				used += length(inst) + 1
+			} else cut = 1
+			inst = ""
+		}
+		BEGIN {
+			setup()
+			printf "{\"class\":%d,\"instances\":[", id
+			cname = ""; inst = ""; aname = ""; err = ""
+			done = 0; cut = 0; used = 0; shown = 0; total = 0
+		}
+		isheader() && $1 + 0 == id + 0 {
+			endinst()
+			cname = $2
+			total++
+			inst = sprintf("{\"entity\":%d,\"attributes\":[", $3)
+			na = 0
+			next
+		}
+		isfooter() { done = 1; next }
+		inst != "" && /^    [^ ]/ {
+			endattr()
+			aname = $1
+			aval = $0
+			sub(/^ +[^ ]+ */, "", aval)
+			rows = ""; nr = 0
+			next
+		}
+		aname != "" && /^     / {
+			s = $0
+			sub(/^ +/, "", s)
+			if (length(rows) < max) rows = rows (nr++ ? "," : "") q(s)
+			else cut = 1
+			next
+		}
+		NF && err == "" { err = $0 }
+		END {
+			endinst()
+			printf "],%s,\"name\":%s,\"instance_count\":%d,\"shown\":%d,\"truncated\":%s}\n", status(done, err), q(cname), total, shown, (cut ? "true" : "false")
+		}'
+}
+
+rawall() {
+	mib all | awk -v max="$MIB_MAX" "$AWKLIB"'
+		BEGIN { setup(); printf "{\"lines\":["; n = 0; used = 0; cut = 0; done = 0 }
+		isfooter() { done = 1 }
+		{
+			if (cut) next
+			s = q($0)
+			if (used + length(s) >= max) { cut = 1; next }
+			used += length(s) + 1
+			printf "%s%s", (n++ ? "," : ""), s
+		}
+		END { printf "],%s,\"truncated\":%s}\n", status(done, ""), (cut ? "true" : "false") }'
+}
+
+case "${1:-}" in
+classes)
+	[ $# -eq 1 ] || usage
+	classes
+	;;
+class)
+	[ $# -eq 2 ] || usage
+	case "$2" in
+	''|*[!0-9]*|0*|??????*) usage ;;
+	esac
+	[ "$2" -le 65535 ] || usage
+	oneclass "$2"
+	;;
+all)
+	[ $# -eq 1 ] || usage
+	rawall
+	;;
+*)
+	usage
+	;;
+esac

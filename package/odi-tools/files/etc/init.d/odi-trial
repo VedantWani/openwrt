@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-trial: at boot, record the running slot (slot-state.sh) and arm the
+# trial guard when this boot is an unproven trial (trial-guard.sh). Not a
+# procd service: both scripts are bounded and exit by themselves, so they
+# are started in the background from boot() and nothing supervises them.
+#
+# Runs after odi-pon (S90) and before the rest of userland has settled.
+# Nothing here blocks boot: if nv cannot read the environment, slot-state.sh
+# reports the slot as unknown and trial-guard.sh decides from that.
+START=91
+
+boot() {
+	[ -x /bin/nv ] || return 0
+	[ -x /etc/scripts/trial-guard.sh ] || return 0
+	# Order matters: trial-guard.sh waits (bounded) for the state file that
+	# slot-state.sh writes first.
+	if [ -x /etc/scripts/slot-state.sh ]; then
+		/etc/scripts/slot-state.sh &
+	fi
+	/etc/scripts/trial-guard.sh &
+	return 0
+}

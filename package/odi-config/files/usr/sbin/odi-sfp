@@ -1,0 +1,226 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-sfp
+#
+# Prints one JSON object for the LuCI "XPON Fibre / SFP" page: the
+# transceiver identity and DDM values, the DDM limits, the transceiver and
+# GPON alarm flags, the monitoring type, the host SerDes state and the full
+# switch MIB counters of port 0 (host SFP) and port 2 (PON). Read-only.
+# Arguments are ignored. Every source is optional: a missing file or tool
+# gives null (or an empty string), never invalid JSON.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+DIAG=${DIAG:-diag}
+FLASH=${FLASH:-/etc/scripts/flash}
+HOST_STATE=${HOST_STATE:-/var/run/host-serdes}
+PARAM_DIR=${PARAM_DIR:-/sys/module/odi_switch/parameters}
+
+# jstr: stdin -> a JSON string body (no quotes); lines are joined with \n
+jstr() {
+	timeout 5 tr '\t\r' '  ' | timeout 5 sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		timeout 5 awk 'NR>1{printf "%s", "\\n"} {printf "%s", $0}'
+}
+
+# qs TEXT: TEXT as a quoted JSON string
+qs() {
+	printf '"%s"' "$(printf '%s' "$1" | jstr)"
+}
+
+# qn TEXT: TEXT as a quoted JSON string, or null when empty
+qn() {
+	if [ -n "$1" ]; then qs "$1"; else printf 'null'; fi
+}
+
+# clean: stdin -> at most 200 lines, printable characters only
+clean() {
+	timeout 5 tr '\t\r' '  ' | timeout 5 tr -cd '\12\40-\176' |
+		timeout 5 head -n 200
+}
+
+# dg ARGS...: the cleaned output of one diag command, or nothing
+dg() {
+	timeout 5 "$DIAG" "$@" 2>/dev/null </dev/null | clean
+}
+
+# text TEXT AWK_PROGRAM: run AWK_PROGRAM over TEXT
+text() {
+	printf '%s\n' "$1" | timeout 5 awk "$2"
+}
+
+# opticsjson TEXT: "diag pon get transceiver all" ("Label: value unit")
+opticsjson() {
+	text "$1" '
+		function str(x) {
+			gsub(/["\\]/, "", x)
+			return x == "" ? "null" : "\"" x "\""
+		}
+		function num(x, unit,    f, n) {
+			n = split(x, f, " ")
+			if (n < 2 || f[1] !~ /^-?[0-9]+(\.[0-9]+)?$/ || f[2] != unit) return "null"
+			return f[1]
+		}
+		{
+			p = index($0, ":")
+			if (!p) next
+			k = substr($0, 1, p - 1)
+			x = substr($0, p + 1)
+			sub(/^[ \t]+/, "", x)
+			sub(/[ \t\r]+$/, "", x)
+			val[k] = x
+		}
+		END {
+			printf "{\"vendor_name\":%s,\"part_number\":%s,", str(val["Vendor Name"]), str(val["Part Number"])
+			printf "\"temperature\":%s,\"voltage\":%s,", str(val["Temperature"]), str(val["Voltage"])
+			printf "\"bias_current\":%s,\"tx_power\":%s,\"rx_power\":%s,", str(val["Bias Current"]), str(val["Tx Power"]), str(val["Rx Power"])
+			printf "\"temp_c\":%s,\"volt_v\":%s,", num(val["Temperature"], "C"), num(val["Voltage"], "V")
+			printf "\"bias_ma\":%s,", num(val["Bias Current"], "mA")
+			printf "\"tx_dbm\":%s,\"rx_dbm\":%s}", num(val["Tx Power"], "dBm"), num(val["Rx Power"], "dBm")
+		}'
+}
+
+# limitsjson TEXT: "diag pon get transceiver limits"
+# ("Temperature alarm high: 100.000000 C")
+limitsjson() {
+	text "$1" '
+		function get(label, unit,    out, i, k, f, n, x) {
+			out = ""
+			for (i = 1; i <= 4; i++) {
+				k = label " " lv[i]
+				x = "null"
+				if (k in val) {
+					n = split(val[k], f, " ")
+					if (n >= 2 && f[1] ~ /^-?[0-9]+(\.[0-9]+)?$/ && f[2] == unit) x = f[1]
+				}
+				out = out (i > 1 ? "," : "") "\"" key[i] "\":" x
+			}
+			return "{" out "}"
+		}
+		BEGIN {
+			split("alarm high,alarm low,warning high,warning low", lv, ",")
+			split("alarm_high,alarm_low,warning_high,warning_low", key, ",")
+		}
+		{
+			p = index($0, ":")
+			if (p) val[substr($0, 1, p - 1)] = substr($0, p + 1)
+		}
+		END {
+			printf "{\"temp_c\":%s,", get("Temperature", "C")
+			printf "\"volt_v\":%s,", get("Voltage", "V")
+			printf "\"bias_ma\":%s,", get("Bias Current", "mA")
+			printf "\"tx_dbm\":%s,", get("Tx Power", "dBm")
+			printf "\"rx_dbm\":%s}", get("Rx Power", "dBm")
+		}'
+}
+
+# flagsjson TEXT: every "NAME, status: STATE" line, as
+# [{"name":NAME,"state":STATE}]
+flagsjson() {
+	text "$1" '
+		BEGIN { printf "[" }
+		{
+			p = index($0, ", status:")
+			if (!p) next
+			k = substr($0, 1, p - 1)
+			x = substr($0, p + 9)
+			gsub(/["\\]/, "", k)
+			gsub(/["\\ \t\r]/, "", x)
+			printf "%s{\"name\":\"%s\",\"state\":\"%s\"}", (n++ ? "," : ""), k, x
+		}
+		END { printf "]" }'
+}
+
+# monjson TEXT: "diag pon get transceiver monitoring-type"
+monjson() {
+	text "$1" '
+		function str(k,    x) {
+			x = val[k]
+			gsub(/["\\]/, "", x)
+			return x == "" ? "null" : "\"" x "\""
+		}
+		{
+			p = index($0, ":")
+			if (!p) next
+			k = substr($0, 1, p - 1)
+			x = substr($0, p + 1)
+			sub(/^[ \t]+/, "", x)
+			sub(/[ \t\r]+$/, "", x)
+			val[k] = x
+		}
+		END {
+			printf "{\"type\":%s,", str("Monitoring type")
+			printf "\"digital_diagnostics\":%s,", str("Digital diagnostics")
+			printf "\"calibration\":%s,", str("Calibration")
+			printf "\"rx_power_type\":%s}", str("Rx power type")
+		}'
+}
+
+# countersjson TEXT: every "name : value" line of "diag mib dump counter port
+# N" as {name:value}, or null when there is none. The digits are copied as
+# text so a large counter is not truncated.
+countersjson() {
+	text "$1" '
+		NF == 3 && $2 == ":" && $1 ~ /^[A-Za-z0-9_]+$/ && $3 ~ /^[0-9]+$/ {
+			printf "%s\"%s\":%s", (n++ ? "," : "{"), $1, $3
+		}
+		END { printf "%s", (n ? "}" : "null") }'
+}
+
+# statekey KEY: the value of KEY=value in the host SerDes state file
+statekey() {
+	timeout 5 sed -n "s/^$1=//p" "$HOST_STATE" 2>/dev/null </dev/null | timeout 5 head -n 1 | clean
+}
+
+# param NAME: a module parameter as true, false or null
+param() {
+	case $(timeout 5 head -n 1 "$PARAM_DIR/$1" 2>/dev/null </dev/null) in
+	Y|1) printf 'true' ;;
+	N|0) printf 'false' ;;
+	*) printf 'null' ;;
+	esac
+}
+
+hostjson() {
+	setting=$(statekey setting)
+	if [ -z "$setting" ] && [ -x "$FLASH" ]; then
+		setting=$(timeout 5 "$FLASH" get HOST_SERDES 2>/dev/null </dev/null | timeout 5 sed -n 's/^HOST_SERDES=//p' | timeout 5 head -n 1 | clean)
+	fi
+	printf '{"setting":%s,' "$(qn "$setting")"
+	printf '"running":%s,' "$(qn "$(statekey running)")"
+	printf '"phase":%s,' "$(qn "$(statekey phase)")"
+	printf '"fallback":%s,' "$(qn "$(statekey fallback)")"
+	printf '"event":%s,' "$(qn "$(statekey event)")"
+	printf '"message":%s,' "$(qn "$(statekey message)")"
+	printf '"link":%s,' "$(param host_link)"
+	printf '"autoneg":%s,' "$(param host_autoneg)"
+	printf '"forced":%s,' "$(param host_forced)"
+	printf '"pause":%s}' "$(param host_pause)"
+}
+
+optics=$(dg pon get transceiver all)
+limits=$(dg pon get transceiver limits)
+flags=$(dg pon get transceiver alarm-status)
+montype=$(dg pon get transceiver monitoring-type)
+gponflags=$(dg gpon get alarm-status)
+port0=$(dg mib dump counter port 0)
+port2=$(dg mib dump counter port 2)
+
+printf '{'
+printf '"optics":%s,' "$(opticsjson "$optics")"
+printf '"limits":%s,' "$(limitsjson "$limits")"
+printf '"alarms":{"transceiver":%s,"gpon":%s},' "$(flagsjson "$flags")" "$(flagsjson "$gponflags")"
+printf '"monitoring":%s,' "$(monjson "$montype")"
+printf '"host":%s,' "$(hostjson)"
+printf '"counters":{"port0":%s,"port2":%s},' "$(countersjson "$port0")" "$(countersjson "$port2")"
+printf '"raw":{'
+printf '"optics":%s,' "$(qs "$optics")"
+printf '"limits":%s,' "$(qs "$limits")"
+printf '"alarm_status":%s,' "$(qs "$flags")"
+printf '"gpon_alarm_status":%s,' "$(qs "$gponflags")"
+printf '"monitoring_type":%s,' "$(qs "$montype")"
+printf '"port0":%s,' "$(qs "$port0")"
+printf '"port2":%s' "$(qs "$port2")"
+printf '}}\n'

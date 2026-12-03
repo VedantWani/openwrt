@@ -1,0 +1,70 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Mount the stock 240 KiB jffs2 config partition at /var/config and seed the
+# two XML stores on a fresh partition. odi-oss's flash/apply.sh and omcid use
+# exactly these paths; the partition is shared with the stock slot.
+START=19
+
+# BusyBox mount does not resolve the odi-oss "mtd:name" syntax. Resolve the
+# name through /proc/mtd to the block device the kernel created.
+mtd_block() {
+	awk -v name="$1" '
+		$4 == "\"" name "\"" {
+			gsub(":", "", $1)
+			sub("^mtd", "/dev/mtdblock", $1)
+			print $1
+			exit
+		}
+	' /proc/mtd
+}
+
+# /var is a symlink to /tmp, so the kernel records the config mount as
+# /tmp/config even when mount(8) was given /var/config. Accept either.
+config_mounted() {
+	grep -qE ' /(var|tmp)/config ' /proc/mounts 2>/dev/null
+}
+
+boot() {
+	for d in run log lock tmp; do mkdir -p "/var/$d"; done
+	mkdir -p /var/config
+
+	config_present=0
+	if ! config_mounted; then
+		dev=$(mtd_block config)
+		if [ -n "$dev" ]; then
+			config_present=1
+		elif [ -e /dev/mtdblock3 ]; then
+			dev=/dev/mtdblock3
+			config_present=1
+		fi
+
+		if [ "$config_present" = 1 ]; then
+			mount -t jffs2 "$dev" /var/config 2>/dev/null || true
+		fi
+
+		if config_mounted; then
+			for f in lastgood.xml lastgood_hs.xml; do
+				[ -s "/var/config/$f" ] ||
+					cp "/etc/config-template/$f" "/var/config/$f" 2>/dev/null || true
+			done
+			[ -e /var/config/odi.conf ] || : > /var/config/odi.conf
+		fi
+	fi
+
+	# Recovery: five short power/SFP boots (three with a non-default host
+	# mode) make this boot a safe-mode boot. The flag is read by
+	# host-serdes.sh/host-autoneg.sh and odi-pon-boot; the identity is not
+	# touched. Without the config partition there is nowhere to count, so
+	# this boot is a safe-mode boot at once.
+	if [ -x /etc/scripts/safe-mode.sh ] && [ ! -e /var/run/odi-safe-counted ]; then
+		: > /var/run/odi-safe-counted
+		if config_mounted; then
+			timeout 15 /etc/scripts/safe-mode.sh count ||
+				echo "odi-config: safe-mode count failed" >&2
+		elif [ "$config_present" = 1 ]; then
+			timeout 15 /etc/scripts/safe-mode.sh no-config ||
+				echo "odi-config: safe-mode no-config failed" >&2
+		fi
+	fi
+}

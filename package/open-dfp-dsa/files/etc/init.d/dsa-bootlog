@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Early persistent boot log for a DSA trial (S20: after odi-config S19 mounts
+# /var/config, before dsa-trial and netifd, which also start at S20 and sort
+# after this name). The DSA image's /var/log is tmpfs, and a failed trial
+# resets to slot 0. /var/config is shared by both slots; /overlay is the
+# fallback. The worker exits at once unless this is the DSA rootfs (see
+# /usr/sbin/dsa-bootlog). This hook always returns 0.
+START=20
+
+boot() {
+	[ -x /usr/sbin/dsa-bootlog ] && /usr/sbin/dsa-bootlog early
+	return 0
+}

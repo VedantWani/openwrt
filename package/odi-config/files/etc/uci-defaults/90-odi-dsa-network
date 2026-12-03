@@ -1,0 +1,23 @@
+#!/bin/sh
+# DSA image only (open-dfp-dsa + no odi-oss switch init): make the br0 bridge
+# use the sfp netdev as its host port instead of the odi-oss eth0.2 demux
+# device from target/linux/odi/base-files/etc/config/network.
+#
+# Runs from /etc/uci-defaults on first boot (before netifd). It is a no-op on
+# odi-oss, where /usr/sbin/dsa-vlan-mode does not exist, and on a DSA image
+# whose br0 already lists only sfp. Safe to re-run.
+
+# Not a DSA image: leave the odi-oss network config alone.
+[ -x /usr/sbin/dsa-vlan-mode ] || exit 0
+# odi-oss switch init present means odi-oss stack: never rewrite there.
+[ -e /etc/init.d/odi-switch ] && exit 0
+
+uci -q get network.br0 >/dev/null || exit 0
+
+if [ "$(uci -q get network.br0.ports)" != "sfp" ]; then
+	uci -q delete network.br0.ports
+	uci add_list network.br0.ports='sfp'
+	uci commit network
+fi
+
+exit 0

@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Late persistent boot log for a DSA trial (S93: after dsa-pon-boot S92). It
+# appends the full dmesg, links, addresses, trial status and PON log to the
+# same dsa-boot.log that the early hook (S20) started, on /var/config or the
+# /overlay fallback. Same guard as the early hook: only the DSA rootfs writes
+# it. This hook always returns 0.
+START=93
+
+boot() {
+	[ -x /usr/sbin/dsa-bootlog ] && /usr/sbin/dsa-bootlog late
+	return 0
+}

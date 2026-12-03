@@ -1,0 +1,17 @@
+Subject: rtl9602c: mark the IPv6 rule check as maybe-unused
+
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 + odi-oss.
+The OpenWrt odi config builds without IPv6, so rtl9602c_l34_rules6_plain()
+has no caller and CONFIG_WERROR=y fails the build.
+---
+--- a/drivers/net/dsa/realtek/rtl9602c-offload.c
++++ b/drivers/net/dsa/realtek/rtl9602c-offload.c
+@@ -5298,7 +5298,7 @@
+  * routes, is one of these. The kernel's own flag, fib6_has_custom_rules(),
+  * stays set from the first rule added on, so the rules themselves are read.
+  */
+-static bool rtl9602c_l34_rules6_plain(void)
++static bool __maybe_unused rtl9602c_l34_rules6_plain(void)
+ {
+ #ifdef CONFIG_IPV6_MULTIPLE_TABLES
+ 	const struct fib_rule *rule;

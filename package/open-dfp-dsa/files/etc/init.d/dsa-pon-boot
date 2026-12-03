@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One-shot PON bring-up for the open-dfp DSA stack (S92). It runs in the
+# background so procd and LuCI are not held up by a slow PON probe; the
+# script itself waits for /dev/pon0omci0, the pon netdev and the omcid ubus
+# object before ifup pon.
+START=92
+
+boot() {
+	/usr/sbin/dsa-pon-boot >/dev/null 2>&1 &
+}

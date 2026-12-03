@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One-shot identity writer for the open-dfp DSA stack (S25). It writes
+# /run/omcid/identity from the odi store before omcid (S91) reads it at start.
+# Init order (OPENWRT-INTEGRATION.md s.1): dsa-config S19 -> netifd S20 ->
+# dsa-serial S25 -> omcid S91 -> dsa-pon-boot S92.
+#
+# The work is shell only and finishes in well under a second, but it still runs
+# in the background, as asked, so boot is not held up. stderr goes to logread.
+# To skip it, create /var/config/dsa-serial.off (the script checks that flag).
+START=25
+
+boot() {
+	( /usr/sbin/dsa-serial 2>&1 | logger -t dsa-serial ) &
+}

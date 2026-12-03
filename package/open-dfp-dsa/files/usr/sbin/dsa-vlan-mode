@@ -1,0 +1,358 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-vlan-mode -- map the odi VLAN settings onto the open-dfp DSA bridge.
+#
+# Reads VLAN_CFG_TYPE, VLAN_MANU_MODE, VLAN_MANU_TAG_VID and VLAN_MANU_TAG_PRI
+# from the odi store and makes the bridge VLAN state match them. The mechanism
+# (bridge own-FDB trap at the PVID, CPU port untagged, no br0.VID) is described
+# in openwrt-port/dsa-port/MODE1-MANAGEMENT.md.
+#
+#   dsa-vlan-mode [--apply | --dry-run | --check] [GEM_IF ...]
+#
+#   --apply     default: change the bridge
+#   --dry-run   print the commands --apply would run; change nothing
+#   --check     exit 0 if the bridge matches the store, 1 if not; change nothing
+#
+# GEM_IF names PON-side service interfaces (gem*). Default: every gem* netdev.
+# The PON port itself is never touched here; the GEM path does that.
+#
+# Environment overrides (all optional; the tests override the paths):
+#   HOST_PORT    host DSA port                              (default sfp)
+#   BR           bridge                                     (default br0)
+#   BOUNCE_LINK  1: take BR down around the vlan_filtering change (default 0)
+#   FLASH, ODI_SETTINGS, IP, BRIDGE, SYSNET, LOG
+#
+# Exit: 0 applied, already matching, or not managed (VLAN_CFG_TYPE is not 1);
+#       1 a bridge command failed, or --check found a mismatch;
+#       2 bad usage, or a store value that cannot be used (nothing changed).
+#
+# Init order: /etc/init.d/dsa-vlan-mode (START=21, after netifd at S20).
+
+set -u
+
+HOST_PORT=${HOST_PORT:-sfp}
+BR=${BR:-br0}
+BOUNCE_LINK=${BOUNCE_LINK:-0}
+FLASH=${FLASH:-/etc/scripts/flash}
+ODI_SETTINGS=${ODI_SETTINGS:-/usr/sbin/odi-settings}
+IP=${IP:-ip}
+BRIDGE=${BRIDGE:-bridge}
+SYSNET=${SYSNET:-/sys/class/net}
+LOG=${LOG:-/var/log/dsa-vlan-mode.log}
+
+MODE=apply
+GEM_ARGS=""
+CFG_TYPE=""
+MANU_MODE=""
+VID=""
+TAG_VID=""
+TAG_PRI=""
+NCMD=0
+NFAIL=0
+_bad=0
+
+say() {
+	echo "dsa-vlan-mode: $*"
+	echo "dsa-vlan-mode: $*" >> "$LOG" 2>/dev/null || true
+}
+
+err() {
+	echo "dsa-vlan-mode: $*" >&2
+	echo "dsa-vlan-mode: $*" >> "$LOG" 2>/dev/null || true
+}
+
+usage() {
+	echo "usage: dsa-vlan-mode [--apply | --dry-run | --check] [GEM_IF ...]" >&2
+	exit 2
+}
+
+# store_get KEY: the value of one odi key, or nothing. flash is the odi store
+# accessor; odi-settings get is the fallback when flash is absent or has no
+# value. Its JSON is read with a grep, which is best effort only.
+store_get() {
+	_v=""
+	if [ -x "$FLASH" ]; then
+		_v=$("$FLASH" get "$1" 2>/dev/null | sed -n "s/^$1=//p" | head -n 1)
+	fi
+	if [ -z "$_v" ] && [ -x "$ODI_SETTINGS" ]; then
+		_v=$("$ODI_SETTINGS" get 2>/dev/null |
+			sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" | head -n 1)
+	fi
+	printf '%s' "$_v"
+}
+
+# vlan_line DEV VID: the 'bridge vlan show' line that carries VID on DEV, or
+# nothing. The first line starts with the device name; later lines do not.
+vlan_line() {
+	"$BRIDGE" vlan show dev "$1" 2>/dev/null |
+		awk -v d="$1" -v v="$2" '
+			{ f = $1; if (f == d) f = $2; if (f == v) { print; exit } }'
+}
+
+has_vid() {
+	[ -n "$(vlan_line "$1" "$2")" ]
+}
+
+# line_has DEV VID WORD: the VID line on DEV contains WORD (PVID, Untagged).
+line_has() {
+	vlan_line "$1" "$2" | grep -q "$3"
+}
+
+# host_pvid_untagged DEV VID: the VID line has both PVID and Untagged.
+host_pvid_untagged() {
+	_l=$(vlan_line "$1" "$2")
+	case "$_l" in
+	*PVID*) case "$_l" in *Untagged*) return 0 ;; esac ;;
+	esac
+	return 1
+}
+
+filtering_now() {
+	"$IP" -d link show "$BR" 2>/dev/null |
+		sed -n 's/.*vlan_filtering \([01]\).*/\1/p' | head -n 1
+}
+
+gem_list() {
+	if [ -n "$GEM_ARGS" ]; then
+		for _g in $GEM_ARGS; do
+			echo "$_g"
+		done
+		return 0
+	fi
+	for _p in "$SYSNET"/gem*; do
+		[ -e "$_p" ] || continue
+		echo "${_p##*/}"
+	done
+}
+
+# run CMD ARGS...: print the command, and run it unless this is a dry run.
+# A failure is reported and counted; the caller decides what can still run.
+run() {
+	NCMD=$((NCMD + 1))
+	say "+ $*"
+	if [ "$MODE" = dry-run ]; then
+		return 0
+	fi
+	"$@" && return 0
+	err "command failed: $*"
+	NFAIL=$((NFAIL + 1))
+	return 1
+}
+
+# set_filtering 0|1: the one place vlan_filtering changes. With BOUNCE_LINK=1
+# the bridge is taken down around the change and brought back up even when
+# the change failed.
+set_filtering() {
+	_bounced=0
+	if [ "$BOUNCE_LINK" = 1 ]; then
+		run "$IP" link set "$BR" down || return 1
+		_bounced=1
+	fi
+	run "$IP" link set "$BR" type bridge vlan_filtering "$1"
+	_rc=$?
+	if [ "$_bounced" = 1 ]; then
+		run "$IP" link set "$BR" up || _rc=1
+	fi
+	return $_rc
+}
+
+# Mode 0 (transparent): filtering off, no service VID on the host port, the
+# GEM interfaces or the bridge. Filtering goes off first, because removing the
+# PVID while it is on would drop untagged frames.
+mode0() {
+	if [ -z "$VID" ]; then
+		say "no valid VLAN_MANU_TAG_VID in the store; no service VLAN entries to remove"
+	fi
+	if [ "$(filtering_now)" = 1 ]; then
+		set_filtering 0 || {
+			err "VLAN entries not removed: vlan_filtering is still on"
+			return 1
+		}
+	fi
+	if [ -n "$VID" ]; then
+		for _d in "$HOST_PORT" $(gem_list); do
+			if has_vid "$_d" "$VID"; then
+				run "$BRIDGE" vlan del dev "$_d" vid "$VID"
+			fi
+		done
+		if has_vid "$BR" "$VID"; then
+			run "$BRIDGE" vlan del dev "$BR" vid "$VID" self
+		fi
+	fi
+	return 0
+}
+
+# Mode 1 (stick tags): the trap. The bridge's self entry is untagged, so the
+# CPU port takes the trapped management frame untagged; the host port has the
+# service VID as PVID; each GEM interface is a tagged member. Entries are
+# written first and vlan_filtering last: with filtering on and no PVID yet,
+# untagged management would be dropped. Decisions use the state before any
+# change, so --dry-run prints the same commands a real run would.
+mode1() {
+	_before=$NFAIL
+
+	if ! line_has "$BR" "$VID" Untagged; then
+		run "$BRIDGE" vlan add dev "$BR" vid "$VID" self untagged
+	fi
+
+	if ! host_pvid_untagged "$HOST_PORT" "$VID"; then
+		run "$BRIDGE" vlan add dev "$HOST_PORT" vid "$VID" pvid untagged
+	fi
+
+	[ -n "$(gem_list)" ] ||
+		say "no gem* interface yet: GEM membership is skipped; run again once omcid has created them"
+
+	for _g in $(gem_list); do
+		_l=$(vlan_line "$_g" "$VID")
+		case "$_l" in
+		"")
+			run "$BRIDGE" vlan add dev "$_g" vid "$VID"
+			;;
+		*Untagged*)
+			# a tagged member must not be untagged; replace the entry
+			run "$BRIDGE" vlan del dev "$_g" vid "$VID"
+			run "$BRIDGE" vlan add dev "$_g" vid "$VID"
+			;;
+		esac
+	done
+
+	if [ "$NFAIL" -ne "$_before" ]; then
+		err "vlan_filtering not enabled: $((NFAIL - _before)) bridge command(s) failed"
+		return 1
+	fi
+	if [ "$(filtering_now)" != 1 ]; then
+		set_filtering 1 || return 1
+	fi
+	return 0
+}
+
+# check_state: compare the bridge with the store. Prints each mismatch.
+check_state() {
+	_bad=0
+	for _p in "$SYSNET/$BR".*; do
+		if [ -e "$_p" ]; then
+			say "mismatch: ${_p##*/} exists; the bridge must not have a VLAN upper"
+			_bad=1
+		fi
+	done
+
+	_want=0
+	[ "$MANU_MODE" = 1 ] && _want=1
+	_now=$(filtering_now)
+	if [ "$_now" != "$_want" ]; then
+		say "mismatch: vlan_filtering is ${_now:-unknown}, want $_want"
+		_bad=1
+	fi
+
+	if [ "$MANU_MODE" = 1 ]; then
+		line_has "$BR" "$VID" Untagged || {
+			say "mismatch: $BR VID $VID self entry is not untagged"
+			_bad=1
+		}
+		host_pvid_untagged "$HOST_PORT" "$VID" || {
+			say "mismatch: $HOST_PORT VID $VID is not PVID untagged"
+			_bad=1
+		}
+		for _g in $(gem_list); do
+			if ! has_vid "$_g" "$VID"; then
+				say "mismatch: $_g is not a member of VID $VID"
+				_bad=1
+			elif line_has "$_g" "$VID" Untagged; then
+				say "mismatch: $_g VID $VID is untagged; it must be tagged"
+				_bad=1
+			fi
+		done
+	elif [ -n "$VID" ]; then
+		for _d in "$HOST_PORT" "$BR" $(gem_list); do
+			if has_vid "$_d" "$VID"; then
+				say "mismatch: $_d still has VID $VID in mode 0"
+				_bad=1
+			fi
+		done
+	fi
+
+	[ "$_bad" = 0 ]
+}
+
+main() {
+	for _a in "$@"; do
+		case "$_a" in
+		--apply) MODE=apply ;;
+		--dry-run) MODE=dry-run ;;
+		--check) MODE=check ;;
+		-*) usage ;;
+		*/*|"") err "refusing interface '$_a'"; exit 2 ;;
+		gem*) GEM_ARGS="$GEM_ARGS $_a" ;;
+		*) err "refusing interface '$_a': only gem* interfaces are taken here"; exit 2 ;;
+		esac
+	done
+
+	CFG_TYPE=$(store_get VLAN_CFG_TYPE)
+	if [ "$CFG_TYPE" != 1 ]; then
+		say "VLAN_CFG_TYPE=${CFG_TYPE:-unset} (not Manual); the bridge VLAN state is left alone"
+		exit 0
+	fi
+
+	MANU_MODE=$(store_get VLAN_MANU_MODE)
+	TAG_VID=$(store_get VLAN_MANU_TAG_VID)
+	TAG_PRI=$(store_get VLAN_MANU_TAG_PRI)
+
+	case "$MANU_MODE" in
+	0|1) ;;
+	*) err "VLAN_MANU_MODE='${MANU_MODE:-unset}' is not 0 or 1; nothing changed"; exit 2 ;;
+	esac
+
+	if [ "$MANU_MODE" = 1 ]; then
+		case "$TAG_VID" in
+		""|*[!0-9]*) err "VLAN_MANU_TAG_VID='${TAG_VID:-unset}' is not a VLAN id; nothing changed"; exit 2 ;;
+		esac
+		VID=$((TAG_VID + 0))
+		if [ "$VID" -lt 1 ] || [ "$VID" -gt 4094 ]; then
+			err "VLAN_MANU_TAG_VID=$TAG_VID is outside 1-4094; nothing changed"
+			exit 2
+		fi
+		if [ -n "$TAG_PRI" ] && [ "$TAG_PRI" != 0 ]; then
+			say "VLAN_MANU_TAG_PRI=$TAG_PRI is not applied: PCP needs a flower or QoS rule (open item)"
+		fi
+	else
+		# Mode 0 only needs the VID to remove what mode 1 left behind.
+		case "$TAG_VID" in
+		""|*[!0-9]*) VID="" ;;
+		*)
+			VID=$((TAG_VID + 0))
+			if [ "$VID" -lt 1 ] || [ "$VID" -gt 4094 ]; then VID=""; fi
+			;;
+		esac
+	fi
+
+	if [ "$MODE" = check ]; then
+		if check_state; then
+			say "bridge matches VLAN_MANU_MODE=$MANU_MODE${VID:+ VID $VID}"
+			exit 0
+		fi
+		exit 1
+	fi
+
+	rc=0
+	if [ "$MANU_MODE" = 1 ]; then
+		mode1 || rc=1
+	else
+		mode0 || rc=1
+	fi
+
+	if [ "$MODE" = dry-run ]; then
+		say "dry-run: $NCMD command(s) listed above, nothing changed"
+	elif [ "$NCMD" -eq 0 ]; then
+		say "bridge already matches VLAN_MANU_MODE=$MANU_MODE${VID:+ VID $VID}; nothing to do"
+	else
+		say "applied $NCMD command(s), $NFAIL failed"
+	fi
+
+	if [ "$NFAIL" -ne 0 ]; then
+		rc=1
+	fi
+	exit $rc
+}
+
+main "$@"

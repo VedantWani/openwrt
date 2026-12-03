@@ -1,0 +1,421 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Andre Ziviani
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+#
+# OUR config accessor. NOT the vendor script of the same name.
+#
+# The path is fixed: confd has this path compiled in and execve()s it. The
+# vendor file at this path is a
+# 251-line wrapper around /bin/xmlconfig, a binary we do not ship and do not
+# copy. This is a reimplementation of the four invocations confd actually
+# makes, working directly on the XML in /var/config:
+#
+#     flash all cs          dump the CS table
+#     flash all hs          dump the HS table
+#     flash set KEY VALUE   set one key, echo KEY=VALUE
+#     flash default cs      merge /etc/config_default.xml into CS
+#
+# It also implements `get KEY`, which the vendor has and our own boot scripts
+# can use rather than each carrying its own sed.
+#
+# WHY THIS IS SOUND HERE AND WOULD NOT BE ON THE VENDOR IMAGE. There, the XML
+# is a serialisation of a live MIB that xmlconfig owns and configd, omci_app
+# and mib all read; editing the file behind their backs would desynchronise
+# them. On this image nothing holds that MIB -- the only readers of the config
+# store are network.sh, which parses the XML directly, and confd. So here the
+# file IS the configuration.
+#
+# ODI-ONLY KEYS. The keys in ODI_KEYS below exist only on this image: the
+# stock lastgood*.xml has never carried them, and this script only edits keys
+# that are already in those files, so a set on them failed ("no such key") and
+# a get printed "GET fail.". They live in a plain KEY=value file on the config
+# partition instead, /var/config/odi.conf (= /etc/config/odi.conf). The stock
+# firmware ignores that file, and every stock key keeps going to the XML
+# exactly as before. Add a name to ODI_KEYS below to add a key; the list is
+# documented in docs/SETTINGS.md. An empty value REMOVES the key, which is how
+# one is cleared. A line that is not KEY=value is left alone and never read.
+# A get on an odi key that holds no value prints KEY= and succeeds, like a
+# stock key present with an empty value: the key is known, it is only empty.
+# "GET fail." stays for a name that is no key at all.
+#
+# /var/config is jffs2 and read-write. Writes are built in a temporary file,
+# copied next to the target and renamed over it, so a power cut leaves the
+# old file intact rather than a half-written one. The temporary directory is
+# a tmpfs: an mv from there is a copy, which removes the target first.
+set -u
+
+# confd starts its children with no environment; export a PATH so that
+# commands started through busybox timeout find /sbin and /usr/sbin too.
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+CS=${CS:-/var/config/lastgood.xml}
+HS=${HS:-/var/config/lastgood_hs.xml}
+DEFAULTS=${DEFAULTS:-/etc/config_default.xml}
+TMPDIR_=${TMPDIR_:-/var/tmp}
+ODI_CONF=${ODI_CONF:-/var/config/odi.conf}
+FLASH_LOCK=${FLASH_LOCK:-$TMPDIR_/flash-writer.lock}
+# Seconds to wait for the writer lock. It stays under the 5 s that confd
+# (odi-ui FLASH_TIMEOUT_MS) waits for any output: flash prints nothing while
+# it waits, so a longer wait was cut off by confd as "flash set timed out"
+# before the busy line below could reach the page. A set takes about 0.1 s
+# on a stick, so 3 s leaves room for the write itself.
+LOCK_S=${LOCK_S:-3}
+REREG_HOLD=${REREG_HOLD:-/var/run/omcid-reregister.hold}
+ODI_KEYS="SYSLOG_SERVER NTP_SERVER ONU_HW_VERSION ONU_VENDOR_ID OMCI_UNKNOWN_ME_OK OMCI_FIXED_ME OMCI_PRIVATE_ME OMCI_VEIP OMCI_POTS_PORTS OMCI_POTS_SLOT_ID OMCI_VOIP_LINE_REPORT OLT_SW_DOWNLOAD OMCI_ACCEPT_REBOOT OMCI_UNI_LOCK VLAN_EAPOL_UNTAGGED OMCI_TCONT_ALLOC_UNSET OMCI_GEM_US_RATE ODI_LASER_UNVERIFIED HOST_AUTONEG HOST_SERDES IGMP_SNOOPING IGMP_PON_DROP GPON_DYING_GASP GPON_KEEP_DISABLE MLD_SNOOPING SFP_HOST_DDM LAN_ROUTES"
+
+# The keys omcid presents to the OLT. While omcid holds a changed identity back
+# after refusals (REREG_HOLD is there, see "Re-registrations are counted" in
+# docs/TOOLS.md), set and default refuse to change them, so a held change
+# never reaches the store and a reboot cannot apply it either. Writing the
+# value a key already has is fine: the web UI saves the whole page.
+IDENTITY_KEYS="GPON_SN GPON_PLOAM_PASSWD LOID LOID_PASSWD LOID_OLD LOID_PASSWD_OLD"
+
+# install_over TMP TARGET: puts TMP in place of TARGET in one rename on
+# TARGET's own filesystem. TMP is copied beside TARGET, checked against
+# TMP, then renamed; TMP is removed either way. Returns non-zero, with
+# TARGET untouched, if any step fails.
+install_over() {
+	_new="$2.new.$$"
+	if cp "$1" "$_new" && cmp -s "$1" "$_new" && mv "$_new" "$2"; then
+		rm -f "$1"
+		return 0
+	fi
+	rm -f "$1" "$_new"
+	return 1
+}
+
+# take_lock: one writer at a time over the whole store, so two sets at once
+# cannot each read the old file and the second rename drop the first change.
+# The lock is flock on fd 9 of a file of its own that is never removed, the
+# same as the fwu writer lock; the kernel drops it when this shell ends, so a
+# killed holder leaves nothing stale. The wait is LOCK_S one-second tries.
+take_lock() {
+	command -v flock >/dev/null 2>&1 || { echo "flash: no flock to take the writer lock" >&2; exit 1; }
+	# The subshell probe is for the message: a redirection that fails on exec
+	# ends the shell before any "|| exit" could run.
+	( : >> "$FLASH_LOCK" ) 2>/dev/null || { echo "flash: cannot open the writer lock $FLASH_LOCK" >&2; exit 1; }
+	exec 9>>"$FLASH_LOCK"
+	_i=0
+	while ! flock -n 9; do
+		[ "$_i" -lt "$LOCK_S" ] || { echo "flash: busy, another flash holds $FLASH_LOCK" >&2; exit 1; }
+		sleep 1
+		_i=$((_i + 1))
+	done
+}
+
+# sed_set KEY ESCAPED_VALUE FILE: FILE with the value of KEY replaced. It is
+# run twice for every rewrite, once into the new file and once into a pipe
+# that cmp compares with it, because a write error in the first run does not
+# always show in the exit status (BusyBox 1.36 sed and grep under /dev/full).
+sed_set() {
+	sed "s/\(Name=\"$1\" Value=\"\)[^\"]*\"/\1$2\"/" "$3"
+}
+
+# add_default KEY VALUE FILE: FILE with KEY added right after the MIB_TABLE
+# Dir line, where xmlconfig would have written it; fails when there is none.
+# Run twice, like sed_set.
+add_default() {
+	awk -v k="$1" -v v="$2" '
+		{ print }
+		!done && /<Dir Name="MIB_TABLE">/ {
+			printf "\t\t<Value Name=\"%s\" Value=\"%s\"/>\n", k, v
+			done = 1
+		}
+		END { exit !done }' "$3"
+}
+
+usage() {
+	echo "usage: flash all {cs|hs}" >&2
+	echo "       flash get KEY" >&2
+	echo "       flash set KEY VALUE" >&2
+	echo "       flash default cs" >&2
+	exit 1
+}
+
+# One key, from whichever file carries it. The closing quote anchors the match,
+# so ELAN_MAC_ADDR cannot be satisfied by ELAN_MAC_ADDR2.
+value_of() {
+	sed -n "s/.*Name=\"$1\" Value=\"\([^\"]*\)\".*/\1/p" "$2" 2>/dev/null | head -n 1
+}
+
+is_odi_key() {
+	for k_ in $ODI_KEYS; do [ "$k_" = "$1" ] && return 0; done
+	return 1
+}
+
+# The key is a validated name from ODI_KEYS, so it is safe inside the pattern.
+odi_value_of() {
+	sed -n "s/^$1=\(.*\)\$/\1/p" "$ODI_CONF" 2>/dev/null | head -n 1
+}
+
+# The odi keys that hold a value, as XML lines in the shape of the stock ones,
+# so confd (which parses `flash all cs` by that shape) sees them. In ODI_KEYS
+# order, and the first line of a key wins, as odi_value_of reads it.
+# One awk over odi.conf, not odi_value_of per key: that was a subshell, sed and
+# head for each of the keys, about 70 forks, and made `flash all cs` (every
+# load of the config page) take 0.37 s on the stick.
+odi_xml() {
+	[ -f "$ODI_CONF" ] || return 0
+	awk -v keys="$ODI_KEYS" '
+		BEGIN { n = split(keys, order, " ") }
+		{
+			i = index($0, "=")
+			if (i < 2)
+				next
+			k = substr($0, 1, i - 1)
+			if (!(k in v))
+				v[k] = substr($0, i + 1)
+		}
+		END {
+			for (j = 1; j <= n; j++)
+				if (v[order[j]] != "")
+					printf "\t\t<Value Name=\"%s\" Value=\"%s\"/>\n", order[j], v[order[j]]
+		}' "$ODI_CONF" 2>/dev/null
+	return 0
+}
+
+has_key() {
+	grep -q "Name=\"$1\" Value=" "$2" 2>/dev/null
+}
+
+# held KEY VALUE: true when KEY is an identity key, omcid holds identity
+# changes back, and VALUE is not what the store has. Says why on stderr.
+held() {
+	[ -f "$REREG_HOLD" ] || return 1
+	_id=0
+	for k_ in $IDENTITY_KEYS; do [ "$k_" = "$1" ] && _id=1; done
+	[ "$_id" = 1 ] || return 1
+	for f_ in "$CS" "$HS"; do
+		if has_key "$1" "$f_"; then
+			[ "$(value_of "$1" "$f_")" = "$2" ] && return 1
+			break
+		fi
+	done
+	_n=$(sed -n 's/^streak \([0-9][0-9]*\)$/\1/p' "$REREG_HOLD" 2>/dev/null | head -n 1)
+	echo "flash: $1 not stored: the OLT refused the last ${_n:-few} identity changes in a row." >&2
+	echo "flash: try it with identity-trial.sh try --confirm $1=..., which stores it once the OLT accepts it." >&2
+	return 0
+}
+
+[ $# -ge 1 ] || usage
+
+case "$1" in
+all)
+	[ $# -eq 2 ] || usage
+	case "$2" in
+	cs) f=$CS ;;
+	hs) f=$HS ;;
+	*)  usage ;;
+	esac
+	if [ ! -f "$f" ]; then
+		echo "flash: $f is not there -- is the config partition mounted?" >&2
+		exit 1
+	fi
+	if [ "$2" = cs ]; then
+		last=$(tail -n 1 "$f")
+		case "$last" in
+		"</"*) sed '$d' "$f"; odi_xml; printf '%s\n' "$last" ;;
+		*)     cat "$f"; odi_xml ;;
+		esac
+	else
+		cat "$f"
+	fi
+	;;
+
+get)
+	[ $# -eq 2 ] || usage
+	if is_odi_key "$2"; then
+		printf '%s=%s\n' "$2" "$(odi_value_of "$2")"
+		exit 0
+	fi
+	for f in "$CS" "$HS"; do
+		if has_key "$2" "$f"; then
+			printf '%s=%s\n' "$2" "$(value_of "$2" "$f")"
+			exit 0
+		fi
+	done
+	echo "GET fail." >&2
+	exit 1
+	;;
+
+set)
+	[ $# -eq 3 ] || usage
+	key=$2
+	val=$3
+	# A key is a name, not a pattern: anything else would be interpreted by
+	# the sed below and could rewrite lines it was never meant to touch.
+	case "$key" in
+	*[!A-Za-z0-9_]*|"") echo "flash: refusing key \"$key\"" >&2; exit 1 ;;
+	esac
+	# The value lands inside an XML attribute delimited by double quotes.
+	# Rejecting the three characters that would break out is honest; quietly
+	# escaping them would store something the operator did not type.
+	case "$val" in
+	*[\"\<\&]*) echo "flash: value may not contain a quote, < or &" >&2; exit 1 ;;
+	*"
+"*) echo "flash: value may not contain a newline" >&2; exit 1 ;;
+	esac
+	# It ALSO lands in a sed REPLACEMENT delimited by /, where \ and / are
+	# special: a value carrying / ends the replacement and everything after
+	# it is read as further sed commands, so one set on one key could rewrite
+	# a different key and still exit 0. Escaping here is the opposite trade
+	# to the rejection above -- it is what makes the byte stored in the file
+	# the byte the operator typed.
+	esc=$(printf '%s' "$val" | sed 's/[\\/]/\\&/g')
+	held "$key" "$val" && exit 1
+
+	if is_odi_key "$key"; then
+		dir=$(dirname "$ODI_CONF")
+		if [ ! -d "$dir" ]; then
+			echo "flash: $dir is not there -- is the config partition mounted?" >&2
+			exit 1
+		fi
+		take_lock
+		# Temp file in the SAME directory, so the rename is one jffs2 rename
+		# and a power cut leaves the old file whole. Other lines are kept
+		# as they are; only this key is replaced (or dropped when empty).
+		tmp="$ODI_CONF.tmp.$$"
+		( : > "$tmp" ) 2>/dev/null || { echo "flash: could not write $tmp" >&2; rm -f "$tmp"; exit 1; }
+		# grep -v exits 1 when it selects no line, which is fine; 2 is an
+		# error. No odi.conf yet is the same as an empty one.
+		odi_new() {
+			if [ -f "$ODI_CONF" ]; then
+				grep -v "^$key=" "$ODI_CONF"
+				[ $? -le 1 ] || return 1
+			fi
+			[ -z "$val" ] || printf '%s=%s\n' "$key" "$val"
+		}
+		# The new file must be byte for byte what the same pipeline gives
+		# now: every other line, in order, and the new line when a value is
+		# set. That catches a short file whatever the commands returned,
+		# and unlike a line count it also catches a last line cut short.
+		if ! odi_new > "$tmp" || ! odi_new | cmp -s - "$tmp"; then
+			echo "flash: could not write $tmp, $ODI_CONF left alone" >&2
+			rm -f "$tmp"
+			exit 1
+		fi
+		if ! mv "$tmp" "$ODI_CONF"; then
+			echo "flash: could not install the new $ODI_CONF" >&2
+			rm -f "$tmp"
+			exit 1
+		fi
+		printf '%s=%s\n' "$key" "$(odi_value_of "$key")"
+		exit 0
+	fi
+
+	target=""
+	for f in "$CS" "$HS"; do
+		has_key "$key" "$f" && { target=$f; break; }
+	done
+	if [ -z "$target" ]; then
+		echo "flash: no such key: $key" >&2
+		exit 1
+	fi
+
+	take_lock
+	tmp="$TMPDIR_/flash.$$"
+	if ! sed_set "$key" "$esc" "$target" > "$tmp" 2>/dev/null; then
+		echo "flash: could not rewrite $target" >&2
+		rm -f "$tmp"
+		exit 1
+	fi
+	# Never install an empty or truncated file over a good one -- a full
+	# jffs2 partition is the realistic way this goes wrong. The check is
+	# the same as for odi.conf: the file must equal what the rewrite gives
+	# again, which a short file does not.
+	if [ ! -s "$tmp" ] || ! sed_set "$key" "$esc" "$target" | cmp -s - "$tmp"; then
+		echo "flash: rewrite produced an empty or short file, $target left alone" >&2
+		rm -f "$tmp"
+		exit 1
+	fi
+	if ! install_over "$tmp" "$target"; then
+		echo "flash: could not install the new $target" >&2
+		exit 1
+	fi
+	# confd reads this line back and parses up to the = sign. printf, not
+	# echo: POSIX echo expands backslash escapes, so a value holding \b
+	# came back to confd with the b gone while the file held it correctly.
+	printf '%s=%s\n' "$key" "$(value_of "$key" "$target")"
+	;;
+
+default)
+	# Merge the image defaults into the CS file: every key the defaults
+	# file names gets its default value, and every other key is left as it
+	# is. /etc/config_default.xml is ours (rootfs/skeleton), nine keys:
+	# DEVICE_TYPE, DUAL_MGMT_MODE, the three OMCI_CUSTOM masks and the four
+	# LOID keys. So this is a reset of those, not of the whole store -- the
+	# management address, the VLAN and the PLOAM password are not in the
+	# defaults and survive it. That is deliberate: the partition is shared
+	# with the other slot, and wiping keys this image does not even read
+	# would reset the stock firmware too.
+	#
+	# HS is never reset. A default key that lives only in the HS file here
+	# (LOID_PASSWD_OLD, on a stick that keeps it where xmlconfig puts it) is
+	# left there and named, rather than a second copy inserted into CS.
+	[ $# -eq 2 ] && [ "$2" = cs ] || { echo "flash: only the cs store can be reset" >&2; exit 1; }
+	if [ ! -s "$DEFAULTS" ]; then
+		echo "FATAL ERROR: no $DEFAULTS in this image; CS left alone." >&2
+		exit 1
+	fi
+	if [ ! -f "$CS" ]; then
+		echo "flash: $CS is not there -- is the config partition mounted?" >&2
+		exit 1
+	fi
+	take_lock
+	tmp="$TMPDIR_/flash.$$"
+	cp "$CS" "$tmp" || { echo "flash: could not copy $CS" >&2; rm -f "$tmp"; exit 1; }
+	pairs=$(sed -n "s/.*<Value Name=\"\([A-Za-z0-9_]*\)\" Value=\"\([^\"]*\)\".*/\1 \2/p" "$DEFAULTS")
+	# A here-document, not a pipe: the loop has to set $failed in this shell.
+	failed=0
+	while read -r key val; do
+		[ -n "$key" ] || continue
+		# A key kept in HS is not changed here, so it is not held either.
+		if { has_key "$key" "$tmp" || ! has_key "$key" "$HS"; } &&
+		   held "$key" "$val"; then
+			failed=1
+		elif has_key "$key" "$tmp"; then
+			esc=$(printf '%s' "$val" | sed 's/[\\/]/\\&/g')
+			if sed_set "$key" "$esc" "$tmp" > "$tmp.n" &&
+			   [ -s "$tmp.n" ] && sed_set "$key" "$esc" "$tmp" | cmp -s - "$tmp.n" &&
+			   mv "$tmp.n" "$tmp"; then
+				printf '%s=%s\n' "$key" "$val"
+			else
+				failed=1
+			fi
+		elif has_key "$key" "$HS"; then
+			echo "$key: kept, it is in the hs store and hs is never reset"
+		else
+			# Absent from both: insert it into the MIB_TABLE Dir, where
+			# xmlconfig would have written it.
+			if add_default "$key" "$val" "$tmp" > "$tmp.n" &&
+			   add_default "$key" "$val" "$tmp" | cmp -s - "$tmp.n" &&
+			   mv "$tmp.n" "$tmp"; then
+				printf '%s=%s (added)\n' "$key" "$val"
+			else
+				echo "flash: no MIB_TABLE in $CS to add $key to" >&2
+				failed=1
+			fi
+		fi
+	done <<EOF_PAIRS
+$pairs
+EOF_PAIRS
+	rm -f "$tmp.n"
+	if [ "$failed" = 1 ] || [ ! -s "$tmp" ]; then
+		echo "FATAL ERROR: the merge failed; $CS left alone." >&2
+		rm -f "$tmp"
+		exit 1
+	fi
+	if ! install_over "$tmp" "$CS"; then
+		echo "flash: could not install the new $CS" >&2
+		exit 1
+	fi
+	echo "Reset CS to default configuration success."
+	;;
+
+*)
+	usage
+	;;
+esac
+exit 0

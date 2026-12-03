@@ -1,0 +1,34 @@
+{
+	"luci-app-odi": {
+		"description": "ODI XPON/OMCI settings, status, diagnostics and firmware",
+		"read": {
+			"file": {
+				"/usr/sbin/odi-settings": [ "exec" ],
+				"/usr/sbin/odi-status": [ "exec" ],
+				"/usr/sbin/odi-sfp": [ "exec" ],
+				"/usr/sbin/odi-channels": [ "exec" ],
+				"/usr/sbin/odi-mib": [ "exec" ],
+				"/usr/sbin/odi-portstats": [ "exec" ],
+				"/usr/sbin/odi-firmware": [ "exec" ],
+				"/etc/scripts/safe-mode.sh": [ "exec" ],
+				"/usr/sbin/odi-diag": [ "exec" ],
+				"/proc/odi_gpon/status": [ "read" ],
+				"/var/config/omci-identity.on": [ "read" ],
+				"/tmp/*.tar": [ "read" ],
+				"/tmp/odi-backup.tar.gz": [ "read" ],
+				"/tmp/odi-diag.tar.gz": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/odi-settings": [ "exec" ],
+				"/usr/sbin/odi-firmware": [ "exec" ],
+				"/etc/scripts/safe-mode.sh": [ "exec" ],
+				"/usr/sbin/odi-diag": [ "exec" ],
+				"/tmp/*.tar": [ "write" ],
+				"/tmp/odi-restore.tar.gz": [ "write" ],
+				"/tmp/odi-diag.tar.gz": [ "write" ]
+			}
+		}
+	}
+}

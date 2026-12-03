@@ -1,0 +1,121 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-portstats
+#
+# Prints one JSON object for the LuCI XPON Statistics page: every switch MIB
+# counter of port 0 (host SFP side) and port 2 (PON), as reported by
+# `diag mib dump counter port N`, plus derived groups (traffic, errors, pause,
+# frame_sizes) and the raw text. Read-only: nothing is reset or written.
+#
+# A port diag does not report gives null. A counter the dump lacks is null in
+# the derived groups. Output that cannot be parsed is kept in "raw".
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+DIAG=${DIAG:-diag}
+PROC_UPTIME=${PROC_UPTIME:-/proc/uptime}
+
+if [ $# -ne 0 ]; then
+	echo "usage: odi-portstats" >&2
+	exit 2
+fi
+
+# jstr: stdin -> body of a JSON string. Tabs and CRs become spaces, other
+# control characters are dropped, backslash and quote are escaped, and line
+# breaks become \n.
+jstr() {
+	timeout 5 tr '\t\r' '  ' | timeout 5 tr -d '\000-\010\013-\037' |
+		timeout 5 sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		timeout 5 awk 'NR>1{printf "%s", "\\n"} {printf "%s", $0}'
+}
+
+# members PORT: diag text on stdin -> the "counters" and derived group members
+# of that port. Only "name : number" lines after the "Port: PORT" header count,
+# so prompts and banners are ignored. Values are copied as digit strings, never
+# put through awk arithmetic, so large octet counters keep every digit.
+members() {
+	timeout 5 awk -v want="$1" '
+	function g(k) { return (k in c) ? c[k] : "null" }
+	function m(key, name) { return "\"" key "\":" g(name) }
+	function dirn(p) {
+		return "{" m("bytes", p "Octets") "," m("unicast", p "UcastPkts") "," \
+			m("multicast", p "MulticastPkts") "," m("broadcast", p "BroadcastPkts") "}"
+	}
+	function sizes(d,    p) {
+		p = "etherStats" d "Pkts"
+		return "{" m("64", p "64Octets") "," m("65-127", p "65to127Octets") "," \
+			m("128-255", p "128to255Octets") "," m("256-511", p "256to511Octets") "," \
+			m("512-1023", p "512to1023Octets") "," m("1024-1518", p "1024to1518Octets") "," \
+			m("1519+", p "1519toMaxOctets") "}"
+	}
+	{ sub(/\r$/, "") }
+	/^Port:/ { on = ($2 == want); next }
+	on && /^[A-Za-z][A-Za-z0-9_]*[ \t]*:[ \t]*[0-9]+[ \t]*$/ {
+		split($0, f, ":")
+		name = f[1]
+		val = f[2]
+		gsub(/[ \t]/, "", name)
+		gsub(/[ \t]/, "", val)
+		sub(/^0+/, "", val)
+		if (val == "") val = "0"
+		if (!(name in c)) order[++n] = name
+		c[name] = val
+	}
+	END {
+		printf "\"counters\":{"
+		for (i = 1; i <= n; i++)
+			printf "%s\"%s\":%s", (i > 1 ? "," : ""), order[i], c[order[i]]
+		printf "},"
+		if (!n) {
+			printf "\"traffic\":null,\"errors\":null,\"pause\":null,\"frame_sizes\":null"
+			exit
+		}
+		printf "\"traffic\":{\"rx\":%s,\"tx\":%s},", dirn("ifIn"), dirn("ifOut")
+		printf "\"errors\":{"
+		printf "%s,", m("in_discards", "dot1dTpPortInDiscards")
+		printf "%s,", m("out_discards", "ifOutDiscards")
+		printf "%s,", m("drop_events", "etherStatsDropEvents")
+		printf "%s,", m("crc_align", "etherStatsCRCAlignErrors")
+		printf "%s,", m("symbol", "dot3StatsSymbolErrors")
+		printf "%s,", m("fragments", "etherStatsFragments")
+		printf "%s,", m("jabbers", "etherStatsJabbers")
+		printf "%s,", m("collisions", "etherStatsCollisions")
+		printf "%s,", m("single_collisions", "dot3StatsSingleCollisionFrames")
+		printf "%s,", m("multiple_collisions", "dot3StatsMultipleCollisionFrames")
+		printf "%s,", m("late_collisions", "dot3StatsLateCollisions")
+		printf "%s,", m("excessive_collisions", "dot3StatsExcessiveCollisions")
+		printf "%s,", m("deferred_tx", "dot3StatsDeferredTransmissions")
+		printf "%s,", m("rx_undersize", "etherStatsRxUndersizePkts")
+		printf "%s,", m("tx_undersize", "etherStatsTxUndersizePkts")
+		printf "%s,", m("rx_oversize", "etherStatsRxOversizePkts")
+		printf "%s,", m("tx_oversize", "etherStatsTxOversizePkts")
+		printf "%s},", m("unknown_control", "dot3ControlInUnknownOpcodes")
+		printf "\"pause\":{%s,%s},", m("dot3InPauseFrames", "dot3InPauseFrames"), \
+			m("dot3OutPauseFrames", "dot3OutPauseFrames")
+		printf "\"frame_sizes\":{\"rx\":%s,\"tx\":%s}", sizes("Rx"), sizes("Tx")
+	}'
+}
+
+# port_json PORT NAME: the object for one port, or null when diag gave nothing
+port_json() {
+	out=$(timeout 10 "$DIAG" mib dump counter port "$1" 2>/dev/null </dev/null)
+	if [ -z "$out" ]; then
+		printf 'null'
+		return 0
+	fi
+	body=$(printf '%s\n' "$out" | members "$1")
+	[ -n "$body" ] || body='"counters":{},"traffic":null,"errors":null,"pause":null,"frame_sizes":null'
+	printf '{"name":"%s",%s,"raw":"%s"}' "$2" "$body" "$(printf '%s\n' "$out" | jstr)"
+}
+
+uptime_s=$(timeout 5 awk '$1 ~ /^[0-9]+(\.[0-9]+)?$/ { split($1, u, "."); print u[1]; exit }' "$PROC_UPTIME" 2>/dev/null)
+
+printf '{"uptime_s":%s,"ports":{' "${uptime_s:-null}"
+printf '"0":'
+port_json 0 host
+printf ',"2":'
+port_json 2 pon
+printf '}}\n'

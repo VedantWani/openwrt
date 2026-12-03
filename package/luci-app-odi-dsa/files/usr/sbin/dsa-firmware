@@ -1,0 +1,152 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-firmware status
+# dsa-firmware flash <image.tar>
+# dsa-firmware commit
+# dsa-firmware cancel
+#
+# DSA replacement for odi-firmware (odi-config): the two firmware slots of the
+# open-dfp stick, driven by onu-update (open-dfp-onu). Each command prints one
+# JSON object. The same keys as odi-firmware status, so firmware.js reads it.
+#
+# Mapping (onu-update usage: status | check FILE | write FILE [BANK] | try [BANK]
+#          | commit | return [BANK]):
+#   flash   check FILE, write the inactive bank, try it (a trial that commit makes
+#           permanent and cancel drops)
+#   commit  commit
+#   cancel  return (back to the committed bank)
+#
+# Not mapped: odi-firmware backup/restore (the odi store tar; no open-dfp
+# equivalent yet). firmware.js calls them, so those buttons fail on DSA.
+#
+# Writes only the inactive bank, and only from a /tmp/NAME.tar path.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+ONU_UPDATE=${ONU_UPDATE:-/usr/sbin/onu-update}
+UPDATE_TIMEOUT=180
+
+usage() {
+	echo "usage: dsa-firmware status | flash <image.tar> | commit | cancel" >&2
+	exit 2
+}
+
+# jstr / qs: as odi-status
+jstr() {
+	timeout 5 tr '\t\r' '  ' | timeout 5 sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		timeout 5 awk 'NR>1{printf "%s", "\\n"} {printf "%s", $0}'
+}
+qs() {
+	printf '"%s"' "$(printf '%s' "$1" | jstr)"
+}
+
+# fail TEXT: a failure object on stdout, then exit 1
+fail() {
+	printf '{"ok":false,"error":%s}\n' "$(qs "$1")"
+	exit 1
+}
+
+# kv TEXT KEY: the value of KEY=VALUE in TEXT, or nothing
+kv() {
+	printf '%s\n' "$1" | timeout 5 awk -F= -v k="$2" '$1 == k { print $2; exit }'
+}
+
+# numeric VALUE: VALUE if it is a plain decimal, else nothing
+numeric() {
+	case $1 in
+	''|*[!0-9]*) return 0 ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+# status_text: `onu-update status`, or nothing if it fails
+status_text() {
+	timeout "$UPDATE_TIMEOUT" "$ONU_UPDATE" status </dev/null 2>/dev/null
+}
+
+# status_json: the odi-firmware status object, built from onu-update status
+status_json() {
+	st=$(status_text)
+	if [ -z "$st" ]; then
+		fail "onu-update status failed"
+	fi
+	running=$(numeric "$(kv "$st" RUNNING)")
+	committed=$(numeric "$(kv "$st" COMMITTED)")
+	next=$(numeric "$(kv "$st" NEXT)")
+	if [ -z "$running" ] || [ -z "$committed" ]; then
+		fail "onu-update status has no RUNNING or COMMITTED"
+	fi
+	# NEXT is the trial slot when one is armed, else the committed slot.
+	trial=false
+	tryactive=2
+	if [ -n "$next" ] && [ "$next" != "$committed" ]; then
+		trial=true
+		tryactive=$next
+	fi
+	inactive=$((1 - running))
+	printf '{"ok":true,"running":%s,"committed":%s,"tryactive":%s,"next":%s,"inactive":%s,' \
+		"$running" "$committed" "$tryactive" "${next:-null}" "$inactive"
+	printf '"trial":%s,"can_commit":%s,"versions":{' "$trial" "$trial"
+	sep=
+	for n in 0 1; do
+		v=$(kv "$st" "BANK${n}_VERSION")
+		[ -n "$v" ] || continue
+		printf '%s"%s":%s' "$sep" "$n" "$(qs "$v")"
+		sep=,
+	done
+	printf '}}\n'
+}
+
+# upd ARGS...: onu-update with the firmware timeout; its exit status
+upd() {
+	timeout "$UPDATE_TIMEOUT" "$ONU_UPDATE" "$@" </dev/null >/dev/null 2>&1
+}
+
+flash() {
+	img=$1
+	case $img in
+	/tmp/*.tar) ;;
+	*) fail "image must be /tmp/NAME.tar" ;;
+	esac
+	case $img in
+	*/..*) fail "image path must not contain .." ;;
+	esac
+	[ -f "$img" ] || fail "no such image: $img"
+
+	st=$(status_text)
+	running=$(numeric "$(kv "$st" RUNNING)")
+	[ -n "$running" ] || fail "onu-update status has no RUNNING"
+	bank=$((1 - running))
+
+	upd check "$img" || fail "onu-update check failed (image refused)"
+	upd write "$img" "$bank" || fail "onu-update write to bank $bank failed"
+	upd try "$bank" || fail "onu-update try $bank failed"
+	printf '{"ok":true,"bank":%s,"trial":true}\n' "$bank"
+}
+
+case "${1:-}" in
+status)
+	[ $# -eq 1 ] || usage
+	status_json
+	;;
+flash)
+	[ $# -eq 2 ] || usage
+	flash "$2"
+	;;
+commit)
+	[ $# -eq 1 ] || usage
+	upd commit || fail "onu-update commit failed"
+	printf '{"ok":true}\n'
+	;;
+cancel)
+	[ $# -eq 1 ] || usage
+	upd return || fail "onu-update return failed"
+	printf '{"ok":true}\n'
+	;;
+*)
+	usage
+	;;
+esac

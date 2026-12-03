@@ -1,0 +1,69 @@
+# ODI DFP-34X-2C2, open-dfp RTL9602C DSA kernel, stage 1 (PON off).
+#
+# Seed fragment for the rtl9602c-dsa subtarget. OpenWrt merges it on top of
+# target/linux/generic/config-6.18 and olddefconfig completes it. It holds
+# only the board, DSA, flash, GPIO and watchdog symbols that open-dfp's
+# stage-1 config (openwrt-port/dsa-port/config.stage1.fragment, Build E) needs
+# and that generic does not set. Top-level CONFIG_KERNEL_* from the OpenWrt
+# .config (config.kernel-diet) is appended after this file, as for odi-oss.
+#
+# The odi-oss config (rtl9602c/config-6.18) is NOT used here: it carries
+# CONFIG_MACH_RTL8686, the mtdparts= and root= command line and the odi-oss
+# drivers. This kernel uses the DTB partition map and the loader's root=.
+
+# --- RTL9602C board and DSA switch ---
+CONFIG_RTL9602C=y
+CONFIG_NET_DSA=y
+CONFIG_NET_DSA_TAG_RTL9602C=y
+CONFIG_NET_DSA_RTL9602C=y
+CONFIG_NET_DSA_RTL9602C_PTP=y
+# CONFIG_NET_DSA_RTL9602C_L34 is not set
+CONFIG_NET_SWITCHDEV=y
+CONFIG_NET_DEVLINK=y
+CONFIG_RTL9602C_ETH=y
+CONFIG_RTL9602C_OPTICS_RO=y
+CONFIG_PHYLIB=y
+CONFIG_PHYLINK=y
+CONFIG_PCS=y
+
+# --- PON: off for stage 1 (no GPON MAC activation) ---
+# CONFIG_PON is not set
+# CONFIG_PON_RTL9602C is not set
+# CONFIG_PON_GN25L95 is not set
+
+# --- optics bus (SFF-8472 at 0x50/0x51; /dev/i2c-0 for diagnostics) ---
+CONFIG_I2C=y
+CONFIG_I2C_CHARDEV=y
+CONFIG_I2C_RTL9602C=y
+
+# --- devicetree, flash map from the built-in DTB ---
+CONFIG_OF=y
+CONFIG_OF_GPIO=y
+CONFIG_BUILTIN_DTB=y
+CONFIG_MIPS_CMDLINE_DTB_EXTEND=y
+CONFIG_CMDLINE_BOOL=y
+CONFIG_CMDLINE="console=ttyS0,115200 print-fatal-signals=1 panic=10 sysctl.kernel.kptr_restrict=2 sysctl.fs.protected_symlinks=1 sysctl.fs.protected_hardlinks=1 sysctl.fs.protected_fifos=1 sysctl.fs.protected_regular=1"
+
+# --- SPI NOR (boot-critical), MTD partitions from DTB ---
+CONFIG_SPI=y
+CONFIG_SPI_MASTER=y
+CONFIG_SPI_REALTEK_RTL=y
+CONFIG_MTD=y
+CONFIG_MTD_BLOCK=y
+CONFIG_MTD_OF_PARTS=y
+CONFIG_MTD_SPI_NOR=y
+CONFIG_MTD_SPI_NOR_USE_4K_SECTORS=y
+# OpenWrt generic already sets CONFIG_MTD_SPLIT_SQUASHFS_ROOT=y and
+# CONFIG_MTD_ROOTFS_ROOT_DEV=y; they are verified in the built .config.
+
+# --- GPIO (boot-critical, the optics TX-disable line) ---
+CONFIG_GPIOLIB=y
+CONFIG_GPIO_REALTEK_OTTO=y
+
+# --- watchdog (boot-critical) ---
+CONFIG_WATCHDOG=y
+CONFIG_REALTEK_OTTO_WDT=y
+
+# --- size: stage-1 open-dfp trims kept (see SIZE-TRIM.md) ---
+# CONFIG_IP_ROUTE_MULTIPATH is not set
+# CONFIG_IP_ROUTE_VERBOSE is not set

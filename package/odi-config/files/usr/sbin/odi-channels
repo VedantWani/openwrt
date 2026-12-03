@@ -1,0 +1,392 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-channels: read-only backend for the LuCI "XPON Channels" page.
+#
+# Prints exactly one JSON object describing the OLT-provisioned T-CONTs, GEM
+# ports and services, with live per-GEM rates from two samples of the flow
+# counters. It writes nothing but its own temporary directory.
+#
+# Sources and joins:
+#   omcli provision      T-CONT (me, alloc_id, index) and GEM (port,
+#                        direction, tcont_me) rows
+#   omcli services       service -> us_gem / ds_gem / pon_inner VLAN / state
+#   omcli conn           service -> flow slots and out_tag priority / VLAN
+#   omcli dump qmap      OMCI priority queues (policy, weight, T-CONT index)
+#   /proc/odi_gpon/ponq  hardware T-CONT blocks, queues, upstream flow->queue
+#   /proc/odi_gpon/flows cumulative per-GEM frame and byte counters
+#
+# A value that cannot be read is null; the failing source is named in "errors".
+
+OMCLI=${OMCLI:-omcli}
+PONQ=${PONQ:-/proc/odi_gpon/ponq}
+FLOWS=${FLOWS:-/proc/odi_gpon/flows}
+PROC_UPTIME=${PROC_UPTIME:-/proc/uptime}
+
+[ $# -eq 0 ] || {
+	echo "usage: odi-channels" >&2
+	exit 2
+}
+
+umask 077
+TMPD=$(mktemp -d /tmp/odi-channels.XXXXXX 2>/dev/null) || {
+	printf '{"ok":false,"errors":["no temporary directory"]}\n'
+	exit 1
+}
+trap 'rm -rf "$TMPD"' EXIT
+trap 'exit 1' HUP INT TERM
+
+errors=
+
+fail() {
+	errors="$errors${errors:+ }$1"
+}
+
+# grab NAME COMMAND...: bounded capture of a command's stdout
+grab() {
+	name=$1
+	shift
+	timeout 5 "$@" >"$TMPD/$name" 2>/dev/null </dev/null || fail "$name"
+}
+
+# sample N: uptime and the flow counters, taken together
+sample() {
+	timeout 5 cat "$PROC_UPTIME" >"$TMPD/up$1" 2>/dev/null </dev/null
+	timeout 5 cat "$FLOWS" >"$TMPD/flows$1" 2>/dev/null </dev/null
+}
+
+sample 1
+[ -s "$TMPD/flows1" ] || fail flows
+sleep 1
+grab provision "$OMCLI" provision
+grab services "$OMCLI" services
+grab conn "$OMCLI" conn
+grab qmap "$OMCLI" dump qmap
+grab ponq cat "$PONQ"
+sample 2
+
+for f in provision services conn qmap ponq flows1 flows2 up1 up2; do
+	[ -f "$TMPD/$f" ] || : >"$TMPD/$f"
+done
+
+cat >"$TMPD/prog.awk" <<'EOF'
+function num(x) { return (x ~ /^[0-9]+$/) ? x : "null" }
+function esc(s,    i, c, out) {
+	if (s !~ /[^ -~]/ && s !~ /["\\]/) return s
+	out = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (c in ctl) out = out ctl[c]
+		else if (c == "\\") out = out "\\\\"
+		else if (c == "\"") out = out "\\\""
+		else out = out c
+	}
+	return out
+}
+function str(s) { return (s == "" || s == "?") ? "null" : "\"" esc(s) "\"" }
+# kv(): the key=value words of the current line into KV
+function kv(    i, p) {
+	split("", KV)
+	for (i = 1; i <= NF; i++) {
+		p = index($i, "=")
+		if (p) KV[substr($i, 1, p - 1)] = substr($i, p + 1)
+	}
+}
+# word(k): the word following the word k on the current line
+function word(k,    i) {
+	for (i = 1; i < NF; i++) if ($i == k) return $(i + 1)
+	return ""
+}
+# paren(k): the number following "k=" or "k " inside conn punctuation
+function paren(k,    s) {
+	if (!match($0, k "[= ][0-9]+")) return ""
+	s = substr($0, RSTART + length(k) + 1, RLENGTH - length(k) - 1)
+	return s
+}
+function raw(sec) { RAW[sec] = RAW[sec] (RAW[sec] == "" ? "" : ",") "\"" esc($0) "\"" }
+function dirname(d) {
+	if (d == "1") return "upstream"
+	if (d == "2") return "downstream"
+	if (d == "3") return "bidirectional"
+	return ""
+}
+# add(list, v): v appended to a comma list once
+function add(list, v) {
+	if (v == "" || v == "null") return list
+	if (index("," list ",", "," v ",")) return list
+	return list (list == "" ? "" : ",") v
+}
+function plus(a, b) {
+	if (b == "null" || b == "") return a
+	if (a == "null") return b
+	return sprintf("%.0f", a + b)
+}
+function delta(key, per,    a, b) {
+	if (dt <= 0 || !((1, key) in CNT) || !((2, key) in CNT)) return "null"
+	a = CNT[1, key] + 0
+	b = CNT[2, key] + 0
+	if (b < a) return "null"
+	return sprintf("%.0f", (b - a) * per / dt)
+}
+function total(key) { return ((2, key) in CNT) ? CNT[2, key] : "null" }
+function flowline(n,    d, g, k, v, i) {
+	if ($1 != "ds" && $1 != "us") return
+	d = $1
+	g = word("gem")
+	if (g !~ /^[0-9]+$/) return
+	split("gem_frames bytes", k, " ")
+	for (i = 1; i <= 2; i++) {
+		v = word(k[i])
+		if (v ~ /^[0-9]+$/) CNT[n, d, g, k[i]] = plus(((n, d, g, k[i]) in CNT) ? CNT[n, d, g, k[i]] : "null", v)
+	}
+}
+BEGIN {
+	for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+	ctl["\t"] = "\\t"
+	ctl["\r"] = "\\r"
+	ctl[sprintf("%c", 127)] = "\\u007f"
+	nt = ng = ns = nq = 0
+}
+sec == "up1" { up1 = $1; next }
+sec == "up2" { up2 = $1; next }
+sec == "flows1" { flowline(1); next }
+sec == "flows2" { raw("flows"); flowline(2); next }
+sec == "provision" {
+	raw(sec)
+	kv()
+	if ($1 == "tcont" && KV["me"] ~ /^[0-9]+$/) {
+		T[nt] = KV["me"]
+		TSEEN[KV["me"]] = 1
+		TALLOC[KV["me"]] = KV["alloc_id"]
+		TIDX[KV["me"]] = KV["index"]
+		nt++
+	} else if ($1 == "gem" && KV["port"] ~ /^[0-9]+$/) {
+		g = KV["port"]
+		if (!(g in GSEEN)) { G[ng++] = g; GSEEN[g] = 1 }
+		GME[g] = KV["me"]
+		GDIR[g] = KV["direction"]
+		GTC[g] = KV["tcont_me"]
+		GUSTD[g] = KV["us_td"]
+		GDSTD[g] = KV["ds_td"]
+	} else if ($1 == "summary") {
+		for (k in KV) SUM[k] = KV[k]
+	}
+	next
+}
+sec == "services" {
+	raw(sec)
+	if ($1 != "service") next
+	kv()
+	id = KV["id"]
+	if (id !~ /^[0-9]+$/) next
+	S[ns++] = id
+	for (k in KV) SV[id, k] = KV[k]
+	next
+}
+sec == "conn" {
+	raw(sec)
+	if ($1 == "SERVID") {
+		cur = $2
+		sub(/:.*/, "", cur)
+		C[cur, "usfid"] = paren("USFID")
+		C[cur, "dsfid"] = paren("DSFID")
+	} else if (cur != "" && /stagMode/) {
+		# the trailing "N services" line must not clear the last service
+		C[cur, "stag"] = word("stagMode")
+		C[cur, "ctag"] = word("ctagMode")
+		if ($0 ~ /out_tag/) {
+			C[cur, "pri"] = paren("pri")
+			C[cur, "vid"] = paren("vid")
+		}
+	}
+	next
+}
+# columns: MEID QID Policy P/W TCID DP Queue CIR PIR UsedCnt
+sec == "qmap" {
+	raw(sec)
+	if ($1 ~ /^0x[0-9A-Fa-f]+$/ && NF >= 10) {
+		Q_ME[nq] = $1; Q_ID[nq] = $2; Q_POL[nq] = $3; Q_PW[nq] = $4
+		Q_TC[nq] = $5; Q_CIR[nq] = $8; Q_PIR[nq] = $9
+		nq++
+	}
+	next
+}
+sec == "ponq" {
+	raw(sec)
+	if ($1 == "tcont") {
+		t = $2
+		HW[nh++] = t
+		HEN[t] = word("en")
+		b = word("block")
+		if (split(b, bb, "+") == 2) { HFIRST[t] = bb[1]; HCOUNT[t] = bb[2] }
+	} else if ($1 == "queue") {
+		q = $2
+		PQ[q] = "{\"queue\":" num(q) ",\"wfq\":" num(word("wfq")) ",\"weight\":" num(word("weight")) \
+			",\"cir\":" num(word("cir")) ",\"pir\":" num(word("pir")) "}"
+	} else if ($1 == "flow") {
+		g = word("gem")
+		if (word("valid") == "1" && word("queue") ~ /^[0-9]+$/) GQ[g] = word("queue")
+	}
+	next
+}
+END {
+	dt = up2 - up1
+
+	# services, and what they say about each GEM
+	for (i = 0; i < ns; i++) {
+		id = S[i]
+		vlan = SV[id, "pon_inner"]
+		if (vlan !~ /^[0-9]+$/) vlan = C[id, "vid"]
+		if (vlan !~ /^[0-9]+$/) vlan = ""
+		pri = C[id, "pri"]
+		# the connection table writes 8 when no 802.1p value is set
+		if (pri !~ /^[0-7]$/) pri = ""
+		us = SV[id, "us_gem"]
+		ds = SV[id, "ds_gem"]
+		st = SV[id, "state"]
+		n = (us == ds) ? 1 : 2
+		for (j = 1; j <= n; j++) {
+			g = (j == 1) ? us : ds
+			if (g !~ /^[0-9]+$/) continue
+			GVL[g] = add(GVL[g], vlan)
+			GPRI[g] = add(GPRI[g], pri)
+			GSVC[g] = add(GSVC[g], id)
+			if (st != "" && (GST[g] == "" || GST[g] == "live")) GST[g] = st
+		}
+		sj = sj (i ? "," : "") "{\"id\":" id ",\"vlan\":" num(vlan) \
+			",\"us_gem\":" num(us) ",\"ds_gem\":" num(ds) \
+			",\"tcont_me\":" num(SV[id, "tcont_me"]) ",\"state\":" str(st) \
+			",\"direction\":" str(dirname(SV[id, "dir"])) ",\"kind\":" str(SV[id, "kind"]) \
+			",\"uni_mask\":" num(SV[id, "uni_mask"]) ",\"rule_gen\":" num(SV[id, "rule_gen"]) \
+			",\"outer_action\":" str(SV[id, "outer_action"]) ",\"inner_action\":" str(SV[id, "inner_action"]) \
+			",\"wan_outer\":" str(SV[id, "wan_outer"]) ",\"wan_inner\":" str(SV[id, "wan_inner"]) \
+			",\"pon_outer\":" str(SV[id, "pon_outer"]) ",\"pon_inner\":" str(SV[id, "pon_inner"]) \
+			",\"priority\":" num(pri) ",\"out_pri_raw\":" num(C[id, "pri"]) ",\"out_vid\":" num(C[id, "vid"]) \
+			",\"usfid\":" num(C[id, "usfid"]) ",\"dsfid\":" num(C[id, "dsfid"]) \
+			",\"stag_mode\":" num(C[id, "stag"]) ",\"ctag_mode\":" num(C[id, "ctag"]) \
+			",\"queue\":" ((us in GQ) ? num(GQ[us]) : "null") "}"
+	}
+
+	# one group per T-CONT, then one for GEM ports that have none
+	groups = nt
+	for (i = 0; i < ng; i++)
+		if (!(GTC[G[i]] in TSEEN)) { T[nt] = ""; groups = nt + 1; break }
+
+	for (x = 0; x < groups; x++) {
+		me = T[x]
+		gj = vl = qs = st = dirs = ""
+		dsb = usb = dsby = usby = dsf = usf = "null"
+		cnt = 0
+		hw = ""
+
+		for (i = 0; i < ng; i++) {
+			g = G[i]
+			if (me == "" ? (GTC[g] in TSEEN) : (GTC[g] != me)) continue
+
+			q = ""
+			if (g in GQ) {
+				q = GQ[g]
+				for (h = 0; h < nh; h++) {
+					t = HW[h]
+					if ((t in HFIRST) && q + 0 >= HFIRST[t] + 0 && q + 0 < HFIRST[t] + HCOUNT[t]) hw = t
+				}
+				qs = add(qs, q)
+			}
+			n = split(GVL[g], vv, ",")
+			for (j = 1; j <= n; j++) vl = add(vl, vv[j])
+			if (GDIR[g] == "1" || GDIR[g] == "3") dirs = add(dirs, "1")
+			if (GDIR[g] == "2" || GDIR[g] == "3") dirs = add(dirs, "2")
+			gst = (g in GST) ? GST[g] : ""
+			if (gst != "" && (st == "" || st == "live")) st = gst
+
+			a = delta("ds" SUBSEP g SUBSEP "bytes", 8)
+			b = delta("us" SUBSEP g SUBSEP "bytes", 8)
+			c = total("ds" SUBSEP g SUBSEP "bytes")
+			d = total("us" SUBSEP g SUBSEP "bytes")
+			e = total("ds" SUBSEP g SUBSEP "gem_frames")
+			f = total("us" SUBSEP g SUBSEP "gem_frames")
+			dsb = plus(dsb, a); usb = plus(usb, b)
+			dsby = plus(dsby, c); usby = plus(usby, d)
+			dsf = plus(dsf, e); usf = plus(usf, f)
+
+			gj = gj (cnt++ ? "," : "") "{\"gem\":" g ",\"me\":" num(GME[g]) \
+				",\"direction\":" str(dirname(GDIR[g])) ",\"direction_code\":" num(GDIR[g]) \
+				",\"queue\":" num(q) ",\"vlans\":[" GVL[g] "],\"priorities\":[" GPRI[g] "]" \
+				",\"services\":[" GSVC[g] "],\"state\":" str(gst) \
+				",\"us_td\":" num(GUSTD[g]) ",\"ds_td\":" num(GDSTD[g]) \
+				",\"ds_bps\":" a ",\"us_bps\":" b \
+				",\"ds_pps\":" delta("ds" SUBSEP g SUBSEP "gem_frames", 1) \
+				",\"us_pps\":" delta("us" SUBSEP g SUBSEP "gem_frames", 1) \
+				",\"ds_frames\":" e ",\"ds_bytes\":" c ",\"us_frames\":" f ",\"us_bytes\":" d "}"
+		}
+
+		# a T-CONT with no GEM on it: fall back to the provisioned index
+		if (hw == "" && me != "" && (TIDX[me] in HEN)) hw = TIDX[me]
+		if (hw != "" && (hw in HFIRST))
+			for (q = HFIRST[hw] + 0; q < HFIRST[hw] + HCOUNT[hw]; q++) qs = add(qs, q "")
+
+		qd = ""
+		n = split(qs, vv, ",")
+		for (j = 1; j <= n; j++)
+			qd = qd (j > 1 ? "," : "") ((vv[j] in PQ) ? PQ[vv[j]] : "{\"queue\":" num(vv[j]) "}")
+
+		oq = ""
+		for (j = 0; j < nq; j++) {
+			if (me == "" || Q_TC[j] != TIDX[me]) continue
+			oq = oq (oq == "" ? "" : ",") "{\"me\":" str(Q_ME[j]) ",\"qid\":" num(Q_ID[j]) \
+				",\"policy\":" str(Q_POL[j]) ",\"priority_weight\":" num(Q_PW[j]) \
+				",\"cir\":" num(Q_CIR[j]) ",\"pir\":" num(Q_PIR[j]) "}"
+		}
+
+		dn = ""
+		if (index("," dirs ",", ",1,")) dn = index("," dirs ",", ",2,") ? "bidirectional" : "upstream"
+		else if (dirs != "") dn = "downstream"
+
+		tj = tj (x ? "," : "") "{\"id\":" num(me) \
+			",\"alloc_id\":" (me == "" ? "null" : num(TALLOC[me])) \
+			",\"index\":" (me == "" ? "null" : num(TIDX[me])) \
+			",\"hw_tcont\":" num(hw) \
+			",\"enabled\":" ((hw != "" && HEN[hw] != "") ? (HEN[hw] == "1" ? "true" : "false") : "null") \
+			",\"queues\":[" qd "],\"omci_queues\":[" oq "],\"vlans\":[" vl "]" \
+			",\"direction\":" str(dn) ",\"state\":" str(st) \
+			",\"ds_bps\":" dsb ",\"us_bps\":" usb \
+			",\"ds_frames\":" dsf ",\"ds_bytes\":" dsby \
+			",\"us_frames\":" usf ",\"us_bytes\":" usby \
+			",\"gems\":[" gj "]}"
+	}
+
+	n = split(errors, vv, " ")
+	for (j = 1; j <= n; j++) ej = ej (j > 1 ? "," : "") str(vv[j])
+
+	printf "{\"ok\":%s,\"sample_s\":%s,", (n ? "false" : "true"), (dt > 0 ? sprintf("%.2f", dt) : "null")
+	printf "\"summary\":{\"services\":%s,\"gem_ports\":%s,\"tconts\":%s,\"vlans\":%s,\"mib_data_sync\":%s},",
+		num(SUM["services"]), num(SUM["gem_ports"]), num(SUM["tconts"]), num(SUM["vlans"]), num(SUM["mib_data_sync"])
+	printf "\"tconts\":["
+	printf "%s", tj
+	printf "],\"services\":["
+	printf "%s", sj
+	printf "],\"raw\":{"
+	n = split("provision services conn qmap ponq flows", vv, " ")
+	for (j = 1; j <= n; j++) {
+		printf "%s\"%s\":[", (j > 1 ? "," : ""), vv[j]
+		printf "%s", RAW[vv[j]]
+		printf "]"
+	}
+	printf "},\"errors\":["
+	printf "%s", ej
+	printf "]}\n"
+}
+EOF
+
+# The output is buffered so that a timed-out awk cannot leave half an object.
+if timeout 10 awk -v errors="$errors" -f "$TMPD/prog.awk" \
+	sec=up1 "$TMPD/up1" sec=up2 "$TMPD/up2" \
+	sec=provision "$TMPD/provision" sec=services "$TMPD/services" \
+	sec=conn "$TMPD/conn" sec=qmap "$TMPD/qmap" sec=ponq "$TMPD/ponq" \
+	sec=flows1 "$TMPD/flows1" sec=flows2 "$TMPD/flows2" \
+	>"$TMPD/out" </dev/null; then
+	cat "$TMPD/out"
+else
+	printf '{"ok":false,"errors":["awk"]}\n'
+	exit 1
+fi

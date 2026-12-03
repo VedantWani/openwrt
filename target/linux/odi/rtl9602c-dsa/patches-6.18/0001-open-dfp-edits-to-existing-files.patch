@@ -1,0 +1,1148 @@
+Subject: Kconfig/Makefile/arch/core edits for RTL9602C DSA+PON
+
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 + odi-oss.
+The series builds only when applied completely.
+---
+diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
+index 1bfd99f2e..c26e52cd9 100644
+--- a/arch/mips/Kbuild.platforms
++++ b/arch/mips/Kbuild.platforms
+@@ -24,6 +24,7 @@ platform-$(CONFIG_PIC32MZDA)		+= pic32/
+ platform-$(CONFIG_RALINK)		+= ralink/
+ platform-$(CONFIG_MACH_RTL8686)		+= rtl8686/
+ platform-$(CONFIG_MIKROTIK_RB532)	+= rb532/
++platform-$(CONFIG_RTL9602C)		+= rtl9602c/
+ platform-$(CONFIG_SGI_IP22)		+= sgi-ip22/
+ platform-$(CONFIG_SGI_IP27)		+= sgi-ip27/
+ platform-$(CONFIG_SGI_IP28)		+= sgi-ip22/
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index e9757b677..c7d73becc 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -703,6 +703,30 @@ config RALINK
+ 	select ARCH_HAS_RESET_CONTROLLER
+ 	select RESET_CONTROLLER
+ 
++config RTL9602C
++	bool "Realtek RTL9602C (Lexra LX5281) based machines"
++	select BOOT_RAW
++	select COMMON_CLK
++	select DMA_NONCOHERENT
++	select IRQ_MIPS_CPU
++	select REALTEK_OTTO_TIMER
++	select SYS_HAS_CPU_R3000
++	select SYS_HAS_EARLY_PRINTK
++	select SYS_SUPPORTS_32BIT_KERNEL
++	select SYS_SUPPORTS_BIG_ENDIAN
++	select HAVE_KERNEL_LZMA
++	select CPU_LEXRA_CACHE
++	select USE_OF
++	select BUILTIN_DTB
++	help
++	  Support for boards built on the Realtek RTL9602C, a SoC for GPON
++	  optical network units, such as the ODI DFP-34X-2C3 SFP stick. Its
++	  Lexra LX5281 core runs big-endian as a MIPS I (R3000) processor.
++	  The kernel carries the board's device tree, and the boot loader
++	  starts it from an LZMA-compressed uImage of the raw kernel.
++
++	  Say Y to build a kernel for such a board.
++
+ config MACH_REALTEK_RTL
+ 	bool "Realtek RTL838x/RTL839x based machines"
+ 	select MIPS_GENERIC
+@@ -2207,6 +2231,14 @@ config CPU_R2300_FPU
+ 	depends on MIPS_FP_SUPPORT
+ 	default y if CPU_R3000
+ 
++config CPU_LEXRA_CACHE
++	bool
++	help
++	  Cache maintenance for the Lexra LX5281 core through CP0 register
++	  20, which cpu_cache_init() uses in place of the R3000 cache code:
++	  that code does not work on this core. Every operation acts on a
++	  whole cache. The platforms built on the core select this.
++
+ config CPU_R3K_TLB
+ 	bool
+ 
+diff --git a/arch/mips/boot/dts/Makefile b/arch/mips/boot/dts/Makefile
+index 6d9dbe945..a1c8bb663 100644
+--- a/arch/mips/boot/dts/Makefile
++++ b/arch/mips/boot/dts/Makefile
+@@ -17,4 +17,5 @@ subdir-$(CONFIG_MACH_PIC32)		+= pic32
+ subdir-$(CONFIG_ATH79)			+= qca
+ subdir-$(CONFIG_RALINK)			+= ralink
+ subdir-$(CONFIG_MACH_REALTEK_RTL)	+= realtek
++subdir-$(CONFIG_RTL9602C)		+= realtek
+ subdir-$(CONFIG_FIT_IMAGE_FDT_XILFPGA)	+= xilfpga
+diff --git a/arch/mips/boot/dts/realtek/Makefile b/arch/mips/boot/dts/realtek/Makefile
+index d27097987..2da1fcd22 100644
+--- a/arch/mips/boot/dts/realtek/Makefile
++++ b/arch/mips/boot/dts/realtek/Makefile
+@@ -1,3 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0
+-dtb-y	+= cisco_sg220-26.dtb
+-dtb-y	+= cameo-rtl9302c-2x-rtl8224-2xge.dtb
++#
++# On MIPS, BUILTIN_DTB links every blob built here into the kernel, and the
++# RTL9602C platform boots with the first one: every line is guarded by its
++# platform, so that another board's tree is never the one it takes.
++#
++dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cisco_sg220-26.dtb
++dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cameo-rtl9302c-2x-rtl8224-2xge.dtb
++dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c3.dtb
+diff --git a/arch/mips/include/asm/cacheflush.h b/arch/mips/include/asm/cacheflush.h
+index 5099c1b65..14c905552 100644
+--- a/arch/mips/include/asm/cacheflush.h
++++ b/arch/mips/include/asm/cacheflush.h
+@@ -87,6 +87,8 @@ static inline void flush_anon_page(struct vm_area_struct *vma,
+ 
+ extern void (*flush_icache_range)(unsigned long start, unsigned long end);
+ extern void (*local_flush_icache_range)(unsigned long start, unsigned long end);
++
++void lexra_cache_init(void);
+ extern void (*__flush_icache_user_range)(unsigned long start,
+ 					 unsigned long end);
+ extern void (*__local_flush_icache_user_range)(unsigned long start,
+diff --git a/arch/mips/include/asm/cpu.h b/arch/mips/include/asm/cpu.h
+index 0fd9f9bbd..0b699885a 100644
+--- a/arch/mips/include/asm/cpu.h
++++ b/arch/mips/include/asm/cpu.h
+@@ -67,6 +67,7 @@
+ #define PRID_IMP_AU1_REV1	0x0100
+ #define PRID_IMP_AU1_REV2	0x0200
+ #define PRID_IMP_R3000		0x0200		/* Same as R2000A  */
++#define PRID_IMP_LEXRA		0xdc00		/* Lexra LX5281 (RTL9602C) */
+ #define PRID_IMP_R6000		0x0300		/* Same as R3000A  */
+ #define PRID_IMP_R4000		0x0400
+ #define PRID_IMP_R6000A		0x0600
+diff --git a/arch/mips/include/asm/tlbmisc.h b/arch/mips/include/asm/tlbmisc.h
+index c1a540669..4b7586781 100644
+--- a/arch/mips/include/asm/tlbmisc.h
++++ b/arch/mips/include/asm/tlbmisc.h
+@@ -8,4 +8,10 @@
+ extern void add_wired_entry(unsigned long entrylo0, unsigned long entrylo1,
+ 	unsigned long entryhi, unsigned long pagemask);
+ 
++/*
++ * - r3k_wired_entries: entries at the bottom of an R3000-style TLB that a
++ *   full flush leaves alone
++ */
++extern int r3k_wired_entries;
++
+ #endif /* __ASM_TLBMISC_H */
+diff --git a/arch/mips/kernel/cpu-r3k-probe.c b/arch/mips/kernel/cpu-r3k-probe.c
+index c004ccb45..629d63e80 100644
+--- a/arch/mips/kernel/cpu-r3k-probe.c
++++ b/arch/mips/kernel/cpu-r3k-probe.c
+@@ -22,6 +22,7 @@
+ #include <asm/mipsregs.h>
+ #include <asm/elf.h>
+ #include <asm/traps.h>
++#include <asm/tlbmisc.h>
+ 
+ #include "fpu-probe.h"
+ 
+@@ -117,10 +118,45 @@ void cpu_probe(void)
+ 			c->options |= MIPS_CPU_FPU;
+ 		c->tlbsize = 64;
+ 		break;
+-	case PRID_COMP_LEGACY | 0xdc00:	/* Lexra RLX5281 */
++	case PRID_COMP_LEGACY | PRID_IMP_LEXRA:
++		/* odi-oss board: same PRId, keep its own CPU description. */
++		if (IS_ENABLED(CONFIG_MACH_RTL8686)) {
++			c->cputype = CPU_R3000;
++			__cpu_name[cpu] = "RLX5281";
++			c->options = MIPS_CPU_TLB | MIPS_CPU_NOFPUEX;
++			c->tlbsize = 64;
++			break;
++		}
++		/*
++		 * The Lexra LX5281 of the Realtek RTL9602C, run as an
++		 * R3000. Without this case the BUG_ON() below would stop
++		 * the boot before any console exists.
++		 */
+ 		c->cputype = CPU_R3000;
+-		__cpu_name[cpu] = "RLX5281";
+-		c->options = MIPS_CPU_TLB | MIPS_CPU_NOFPUEX;
++		__cpu_name[cpu] = "Lexra LX5281";
++		/*
++		 * A full flush clears the whole TLB, entries 0 to 7
++		 * included: whether this core's random replacement, like
++		 * the R3000's, never selects them is not verified, and
++		 * nothing on this platform installs wired entries there.
++		 */
++		r3k_wired_entries = 0;
++		/*
++		 * MIPS_CPU_3K_CACHE as on the R3000, but the cache is
++		 * served by the Lexra cache code (CONFIG_CPU_LEXRA_CACHE).
++		 * MIPS_CPU_LLSC: the core runs ll and sc of MIPS II, in
++		 * kernel and user mode, cached and uncached; sc stores and
++		 * reports success unless an exception came after the ll,
++		 * and the instruction after an ll waits for its result as
++		 * after a lw (measured on this board). No FPU probe:
++		 * __cpu_has_fpu() enables coprocessor 1 and reads its
++		 * implementation register, which on a core without an FPU
++		 * faults before any console exists; whether this core has
++		 * one is not verified.
++		 */
++		c->options = MIPS_CPU_TLB | MIPS_CPU_3K_CACHE |
++			     MIPS_CPU_NOFPUEX | MIPS_CPU_LLSC;
++		/* As on the R3000; the size is not probed and not verified. */
+ 		c->tlbsize = 64;
+ 		break;
+ 	}
+diff --git a/arch/mips/kernel/relocate_kernel.S b/arch/mips/kernel/relocate_kernel.S
+index de894a021..357c58d5d 100644
+--- a/arch/mips/kernel/relocate_kernel.S
++++ b/arch/mips/kernel/relocate_kernel.S
+@@ -10,6 +10,8 @@
+ #include <asm/mipsregs.h>
+ #include <asm/stackframe.h>
+ #include <asm/addrspace.h>
++#include <asm/lexra-cctl.h>
++#include <asm/sync.h>
+ 
+ #include <kernel-entry-init.h>
+ 
+@@ -92,8 +94,20 @@ done:
+ 	syncw
+ 	synci		0($0)
+ 	.set pop
++#elif defined(CONFIG_CPU_LEXRA_CACHE)
++	/*
++	 * The new kernel was copied through the cached segment: write the
++	 * data cache back and invalidate it, then invalidate the instruction
++	 * cache, as c-lexra.c does.
++	 */
++	li		t0, LEXRA_CCTL_DCACHE_WB_INV
++	mtc0		zero, $20
++	mtc0		t0, $20
++	li		t0, LEXRA_CCTL_ICACHE_INV
++	mtc0		zero, $20
++	mtc0		t0, $20
+ #else
+-	sync
++	__SYNC(full, always)
+ #endif
+ 	/* jump to kexec_start_address */
+ 	j		s1
+@@ -129,7 +143,7 @@ LEAF(kexec_smp_wait)
+ #ifdef USE_KEXEC_SMP_WAIT_FINAL
+ 	kexec_smp_wait_final
+ #else
+-	sync
++	__SYNC(full, always)
+ #endif
+ 	j		s1
+ 	END(kexec_smp_wait)
+diff --git a/arch/mips/mm/Makefile b/arch/mips/mm/Makefile
+index 304692391..56217ea72 100644
+--- a/arch/mips/mm/Makefile
++++ b/arch/mips/mm/Makefile
+@@ -35,6 +35,7 @@ obj-$(CONFIG_DMA_NONCOHERENT)	+= dma-noncoherent.o
+ obj-$(CONFIG_CPU_R3K_TLB)	+= tlb-r3k.o
+ obj-$(CONFIG_CPU_R4K_CACHE_TLB) += c-r4k.o cex-gen.o tlb-r4k.o
+ obj-$(CONFIG_CPU_R3000)		+= c-r3k.o
++obj-$(CONFIG_CPU_LEXRA_CACHE)	+= c-lexra.o
+ obj-$(CONFIG_CPU_SB1)		+= c-r4k.o cerr-sb1.o cex-sb1.o tlb-r4k.o
+ obj-$(CONFIG_CPU_CAVIUM_OCTEON) += c-octeon.o cex-oct.o tlb-r4k.o
+ 
+diff --git a/arch/mips/mm/cache.c b/arch/mips/mm/cache.c
+index ad9b0430a..b6baf4d28 100644
+--- a/arch/mips/mm/cache.c
++++ b/arch/mips/mm/cache.c
+@@ -205,7 +205,13 @@ static inline void setup_protection_map(void)
+ 
+ void cpu_cache_init(void)
+ {
+-	if (IS_ENABLED(CONFIG_CPU_R3000) && cpu_has_3k_cache)
++	/*
++	 * A Lexra core is probed as an R3000 with an R3000-style cache, but
++	 * the R3000 cache code does not work on it: its own comes first.
++	 */
++	if (IS_ENABLED(CONFIG_CPU_LEXRA_CACHE))
++		lexra_cache_init();
++	else if (IS_ENABLED(CONFIG_CPU_R3000) && cpu_has_3k_cache)
+ 		r3k_cache_init();
+ 	if ((IS_ENABLED(CONFIG_CPU_R4K_CACHE_TLB) ||
+ 	     IS_ENABLED(CONFIG_CPU_SB1)) && cpu_has_4k_cache)
+diff --git a/arch/mips/mm/tlb-r3k.c b/arch/mips/mm/tlb-r3k.c
+index 173f7b360..93ddfb00e 100644
+--- a/arch/mips/mm/tlb-r3k.c
++++ b/arch/mips/mm/tlb-r3k.c
+@@ -52,6 +52,14 @@ static void local_flush_tlb_from(int entry)
+ 	write_c0_entryhi(old_ctx);
+ }
+ 
++/*
++ * How many entries at the bottom of the TLB a full flush leaves alone: 8 on
++ * the R3000, whose random replacement never selects entries 0 to 7.
++ * cpu_probe() sets it to 0 for a core whose full flush must clear every
++ * entry.
++ */
++int r3k_wired_entries = 8;
++
+ void local_flush_tlb_all(void)
+ {
+ 	unsigned long flags;
+@@ -60,7 +68,7 @@ void local_flush_tlb_all(void)
+ 	printk("[tlball]");
+ #endif
+ 	local_irq_save(flags);
+-	local_flush_tlb_from(8);
++	local_flush_tlb_from(r3k_wired_entries);
+ 	local_irq_restore(flags);
+ }
+ 
+@@ -95,7 +103,14 @@ void local_flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 				tlb_probe();
+ 				idx = read_c0_index();
+ 				write_c0_entrylo0(0);
+-				write_c0_entryhi(KSEG0);
++				/*
++				 * Retire the entry at an unmapped KSEG0
++				 * address of its own, 0x80000000 + entry *
++				 * 1 MiB: a shared value would leave several
++				 * entries with one EntryHi, which the
++				 * architecture leaves undefined.
++				 */
++				write_c0_entryhi((idx | 0x80000) << 12);
+ 				if (idx < 0)		/* BARRIER */
+ 					continue;
+ 				tlb_write_indexed();
+@@ -132,7 +147,8 @@ void local_flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ 			tlb_probe();
+ 			idx = read_c0_index();
+ 			write_c0_entrylo0(0);
+-			write_c0_entryhi(KSEG0);
++			/* An unmapped KSEG0 address unique to the entry */
++			write_c0_entryhi((idx | 0x80000) << 12);
+ 			if (idx < 0)			/* BARRIER */
+ 				continue;
+ 			tlb_write_indexed();
+@@ -165,7 +181,8 @@ void local_flush_tlb_page(struct vm_area_struct *vma, unsigned long page)
+ 		tlb_probe();
+ 		idx = read_c0_index();
+ 		write_c0_entrylo0(0);
+-		write_c0_entryhi(KSEG0);
++		/* An unmapped KSEG0 address unique to the entry */
++		write_c0_entryhi((idx | 0x80000) << 12);
+ 		if (idx < 0)				/* BARRIER */
+ 			goto finish;
+ 		tlb_write_indexed();
+diff --git a/drivers/clocksource/timer-rtl-otto.c b/drivers/clocksource/timer-rtl-otto.c
+index 6113d2fdd..dd236a7ba 100644
+--- a/drivers/clocksource/timer-rtl-otto.c
++++ b/drivers/clocksource/timer-rtl-otto.c
+@@ -225,7 +225,7 @@ static int rttm_enable_clocksource(struct clocksource *cs)
+ 	return 0;
+ }
+ 
+-struct rttm_cs rttm_cs = {
++static struct rttm_cs rttm_cs = {
+ 	.to = {
+ 		.flags	= TIMER_OF_BASE | TIMER_OF_CLOCK,
+ 	},
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 3b7284938..7ec3eb1de 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -601,7 +601,7 @@ config GPIO_RDA
+ 
+ config GPIO_REALTEK_OTTO
+ 	tristate "Realtek Otto GPIO support"
+-	depends on MACH_REALTEK_RTL
++	depends on MACH_REALTEK_RTL || RTL9602C
+ 	default MACH_REALTEK_RTL
+ 	select GPIO_GENERIC
+ 	select GPIOLIB_IRQCHIP
+diff --git a/drivers/gpio/gpio-realtek-otto.c b/drivers/gpio/gpio-realtek-otto.c
+index de527f4fc..a9a6a02c8 100644
+--- a/drivers/gpio/gpio-realtek-otto.c
++++ b/drivers/gpio/gpio-realtek-otto.c
+@@ -334,6 +334,17 @@ static const struct irq_chip realtek_gpio_irq_chip = {
+ };
+ 
+ static const struct of_device_id realtek_gpio_of_match[] = {
++	/*
++	 * RTL9602C: line N is bit N of a 32-bit word in the CPU's own
++	 * big-endian byte order, which the reversed port order reads with
++	 * plain 32-bit accesses; the byte-swapped access of the generic entry
++	 * would put line 13 on bit 21. This bit order is not verified. No line
++	 * is used as an interrupt, so interrupts stay disabled.
++	 */
++	{
++		.compatible = "realtek,rtl9602c-gpio",
++		.data = (void *)(GPIO_PORTS_REVERSED | GPIO_INTERRUPTS_DISABLED),
++	},
+ 	{
+ 		.compatible = "realtek,otto-gpio",
+ 		.data = (void *)GPIO_INTERRUPTS_DISABLED,
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 4515ded43..396963c91 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -1093,6 +1093,19 @@ config I2C_RK3X
+ 	  This driver can also be built as a module. If so, the module will
+ 	  be called i2c-rk3x.
+ 
++config I2C_RTL9602C
++	tristate "Realtek RTL9602C optics I2C master"
++	depends on NET_DSA_RTL9602C || COMPILE_TEST
++	select AUXILIARY_BUS
++	help
++	  Say Y here to include support for the I2C master of the Realtek
++	  RTL9602C that the optics of a GPON SFP stick hang on. The switch
++	  driver makes the device this driver binds to; without it the switch
++	  driver can neither identify the module nor read its diagnostics.
++
++	  This driver can also be built as a module. If so, the module will
++	  be called i2c-rtl9602c.
++
+ config I2C_RTL9300
+ 	tristate "Realtek RTL9300 I2C controller"
+ 	depends on MACH_REALTEK_RTL || COMPILE_TEST
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index fb985769f..e92ee9061 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -104,6 +104,7 @@ obj-$(CONFIG_I2C_QUP)		+= i2c-qup.o
+ obj-$(CONFIG_I2C_RIIC)		+= i2c-riic.o
+ obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
+ obj-$(CONFIG_I2C_RTL9300)	+= i2c-rtl9300.o
++obj-$(CONFIG_I2C_RTL9602C)	+= i2c-rtl9602c.o
+ obj-$(CONFIG_I2C_RZV2M)		+= i2c-rzv2m.o
+ obj-$(CONFIG_I2C_S3C2410)	+= i2c-s3c2410.o
+ obj-$(CONFIG_I2C_SH7760)	+= i2c-sh7760.o
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index ac12eaf11..f0f0505fd 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -550,6 +550,8 @@ source "drivers/net/ieee802154/Kconfig"
+ 
+ source "drivers/net/wwan/Kconfig"
+ 
++source "drivers/net/pon/Kconfig"
++
+ config XEN_NETDEV_FRONTEND
+ 	tristate "Xen network device frontend driver"
+ 	depends on XEN
+diff --git a/drivers/net/Makefile b/drivers/net/Makefile
+index 73bc63ecd..174c7d54a 100644
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -75,6 +75,7 @@ obj-$(CONFIG_WAN) += wan/
+ obj-$(CONFIG_WLAN) += wireless/
+ obj-$(CONFIG_IEEE802154) += ieee802154/
+ obj-$(CONFIG_WWAN) += wwan/
++obj-$(CONFIG_PON) += pon/
+ obj-$(CONFIG_MCTP) += mctp/
+ 
+ obj-$(CONFIG_VMXNET3) += vmxnet3/
+diff --git a/drivers/net/dsa/realtek/Kconfig b/drivers/net/dsa/realtek/Kconfig
+index d6eb6713e..2cbe46dea 100644
+--- a/drivers/net/dsa/realtek/Kconfig
++++ b/drivers/net/dsa/realtek/Kconfig
+@@ -50,3 +50,76 @@ config NET_DSA_REALTEK_RTL8366RB_LEDS
+ 	default NET_DSA_REALTEK_RTL8366RB
+ 
+ endif
++
++config RTL9602C_OPTICS_RO
++	bool "RTL9602C: never write to the optics part"
++	depends on NET_DSA_RTL9602C
++	help
++	  At every bring-up of the PON, the driver of the optics' laser
++	  driver (PON_GN25L95) puts back the configuration the module loads
++	  at power-up: its automatic extinction-ratio loop on, and the power
++	  set point it found at its first bring-up. When the OLT asks for a
++	  lower transmit power level, it lowers that set point, and it puts
++	  the module's own level back at an orderly restart. These changes
++	  are made so that the module does not store them: they last until
++	  the module loses power.
++	  To make them the driver shows the laser driver's configuration
++	  table through A2h byte 127, the page select, which the module keeps
++	  across a power cycle: it writes the byte only when it holds another
++	  page, and writes it back as it was found. The adapter of the optics'
++	  I2C master, which I2C_RTL9602C registers, passes those writes on
++	  only for a module the switch driver has identified as one the laser
++	  driver's code was measured on.
++
++	  With this option the adapter refuses every write, from the laser
++	  driver and from userspace through i2c-dev alike, so that nothing on
++	  the board can change the module: no transmit power level, and the
++	  "tables" debugfs view, which writes the page select, shows only the
++	  table selected. The diagnostics read through hwmon and the debugfs
++	  views that only read stay as they are.
++
++	  Say Y for an image that must leave the module as it was found. A
++	  loop turned off, or a lower set point left, by an earlier kernel
++	  then stays so until the module loses power. If unsure, say N.
++
++config NET_DSA_RTL9602C
++	tristate "Realtek RTL9602C switch"
++	depends on NET_DSA
++	depends on HAS_IOMEM
++	depends on I2C
++	depends on PTP_1588_CLOCK_OPTIONAL
++	depends on RTL9602C_ETH || !RTL9602C_ETH
++	depends on HWMON || HWMON=n
++	select AUXILIARY_BUS
++	select MFD_SYSCON
++	select NET_DSA_TAG_RTL9602C
++	imply I2C_RTL9602C
++	imply PON_RTL9602C
++	help
++	  DSA driver for the Ethernet switch of Realtek RTL9602C SoCs, the
++	  chip of GPON ONUs such as SFP sticks. The switch has a SerDes port
++	  to the host, the PON port and the CPU port, whose conduit is the
++	  RTL9602C_ETH driver. Besides the switch itself (bridging, VLANs, the
++	  address table, ACL and classifier rules, QoS, storm control and
++	  L3/NAT offload). It also registers the switch's IEEE 1588 clock,
++	  reports the SoC's die temperature through hwmon as "rtl9602c",
++	  and decides whether the optics may be written, whose I2C master
++	  has a driver of its own, I2C_RTL9602C, and their laser driver
++	  another, such as PON_GN25L95. The chip's GPON MAC, with the PON
++	  class's ONU, its OMCI channel and a network interface per GEM port,
++	  has a driver of its own too, PON_RTL9602C, which this driver makes a
++	  device for.
++
++	  Say Y or M on an RTL9602C board. To compile this driver as a module,
++	  choose M here: the module will be called rtl9602c.
++
++config NET_DSA_RTL9602C_KUNIT_TEST
++	bool "KUnit tests of the Realtek RTL9602C switch driver" if !KUNIT_ALL_TESTS
++	depends on NET_DSA_RTL9602C && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Build the KUnit tests of the driver's pure functions, the NAPT
++	  hashes and the fields of the L3/NAT engine's table entries, into
++	  the driver. They run when the driver is loaded.
++
++	  If unsure, say N.
+diff --git a/drivers/net/dsa/realtek/Makefile b/drivers/net/dsa/realtek/Makefile
+index 17367bcba..77fa3b65d 100644
+--- a/drivers/net/dsa/realtek/Makefile
++++ b/drivers/net/dsa/realtek/Makefile
+@@ -16,3 +16,5 @@ ifdef CONFIG_NET_DSA_REALTEK_RTL8366RB_LEDS
+ rtl8366-objs 				+= rtl8366rb-leds.o
+ endif
+ obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb.o
++obj-$(CONFIG_NET_DSA_RTL9602C)		+= rtl9602c.o
++rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o rtl9602c-ptp.o
+diff --git a/drivers/net/ethernet/realtek/Kconfig b/drivers/net/ethernet/realtek/Kconfig
+index 272c83bfd..a3ff42307 100644
+--- a/drivers/net/ethernet/realtek/Kconfig
++++ b/drivers/net/ethernet/realtek/Kconfig
+@@ -6,7 +6,7 @@
+ config NET_VENDOR_REALTEK
+ 	bool "Realtek devices"
+ 	default y
+-	depends on PCI || (PARPORT && X86)
++	depends on PCI || (PARPORT && X86) || RTL9602C
+ 	help
+ 	  If you have a network (Ethernet) card belonging to this class, say Y.
+ 
+@@ -140,4 +140,16 @@ config RTASE
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called rtase. This is recommended.
+ 
++config RTL9602C_ETH
++	tristate "Realtek RTL9602C switch CPU port"
++	depends on RTL9602C || COMPILE_TEST
++	help
++	  Driver for the CPU port of the switch in Realtek RTL9602C SoCs: the
++	  DMA engine that moves frames between memory and the switch. It is
++	  the conduit of the RTL9602C DSA switch driver and also carries the
++	  OMCI channel of the PON port, so say Y or M on an RTL9602C board.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called rtl9602c-eth.
++
+ endif # NET_VENDOR_REALTEK
+diff --git a/drivers/net/ethernet/realtek/Makefile b/drivers/net/ethernet/realtek/Makefile
+index 046adf503..642dd3f32 100644
+--- a/drivers/net/ethernet/realtek/Makefile
++++ b/drivers/net/ethernet/realtek/Makefile
+@@ -10,3 +10,4 @@ r8169-y += r8169_main.o r8169_firmware.o r8169_phy_config.o
+ r8169-$(CONFIG_R8169_LEDS) += r8169_leds.o
+ obj-$(CONFIG_R8169) += r8169.o
+ obj-$(CONFIG_RTASE) += rtase/
++obj-$(CONFIG_RTL9602C_ETH) += rtl9602c-eth.o
+diff --git a/drivers/ptp/ptp_clock.c b/drivers/ptp/ptp_clock.c
+index ef020599b..28465367f 100644
+--- a/drivers/ptp/ptp_clock.c
++++ b/drivers/ptp/ptp_clock.c
+@@ -159,7 +159,16 @@ static int ptp_clock_adjtime(struct posix_clock *pc, struct __kernel_timex *tx)
+ 		delta = ktime_to_ns(kt);
+ 		err = ops->adjtime(ops, delta);
+ 	} else if (tx->modes & ADJ_FREQUENCY) {
+-		long ppb = scaled_ppm_to_ppb(tx->freq);
++		long ppb;
++
++		/*
++		 * adjfine() takes a long, which on a 32-bit architecture holds
++		 * less than freq can carry: a larger request would be cut,
++		 * and the cut value checked and applied.
++		 */
++		if (tx->freq != (long)tx->freq)
++			return -ERANGE;
++		ppb = scaled_ppm_to_ppb(tx->freq);
+ 		if (ppb > ops->max_adj || ppb < -ops->max_adj)
+ 			return -ERANGE;
+ 		err = ops->adjfine(ops, tx->freq);
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index 1872f9d54..ffd338d45 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -890,6 +890,16 @@ config SPI_PXA2XX
+ config SPI_PXA2XX_PCI
+ 	def_tristate SPI_PXA2XX && PCI && COMMON_CLK
+ 
++config SPI_REALTEK_RTL
++	tristate "Realtek RTL838x/RTL839x/RTL9602C SPI controller"
++	depends on MACH_REALTEK_RTL || RTL9602C || COMPILE_TEST
++	default MACH_REALTEK_RTL
++	help
++	  This enables support for the SPI controller of the Realtek
++	  RTL838x, RTL839x and RTL9602C SoCs, which drives the SPI NOR
++	  flash the SoC boots from. The CPU moves every byte through the
++	  controller's data register, one to four bytes at a time.
++
+ config SPI_REALTEK_SNAND
+ 	tristate "Realtek SPI-NAND Flash Controller"
+ 	depends on MACH_REALTEK_RTL || COMPILE_TEST
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index 1f7c06a30..3a244dee2 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -124,7 +124,7 @@ obj-$(CONFIG_SPI_QUP)			+= spi-qup.o
+ obj-$(CONFIG_SPI_ROCKCHIP)		+= spi-rockchip.o
+ obj-$(CONFIG_SPI_ROCKCHIP_SFC)		+= spi-rockchip-sfc.o
+ obj-$(CONFIG_SPI_RB4XX)			+= spi-rb4xx.o
+-obj-$(CONFIG_MACH_REALTEK_RTL)		+= spi-realtek-rtl.o
++obj-$(CONFIG_SPI_REALTEK_RTL)		+= spi-realtek-rtl.o
+ obj-$(CONFIG_SPI_REALTEK_SNAND)		+= spi-realtek-rtl-snand.o
+ obj-$(CONFIG_SPI_RPCIF)			+= spi-rpc-if.o
+ obj-$(CONFIG_SPI_RSPI)			+= spi-rspi.o
+diff --git a/drivers/spi/spi-realtek-rtl.c b/drivers/spi/spi-realtek-rtl.c
+index 0b0123e20..7d04398f5 100644
+--- a/drivers/spi/spi-realtek-rtl.c
++++ b/drivers/spi/spi-realtek-rtl.c
+@@ -140,10 +140,12 @@ static void init_hw(struct rtspi *rtspi)
+ 	writel(value, REG(RTL_SPI_SFCR));
+ 
+ 	value = readl(REG(RTL_SPI_SFCSR));
+-	/* Permanently disable CS1, since it's never used */
+-	value |= RTL_SPI_SFCSR_CSB1;
+-	/* Select CS0 for use */
+-	value &= RTL_SPI_SFCSR_CS;
++	/*
++	 * Start with CS0 deasserted and permanently disable CS1, since it's
++	 * never used. The chip select bit is left as the boot loader set it
++	 * for the flash it booted from.
++	 */
++	value |= RTL_SPI_SFCSR_CSB0 | RTL_SPI_SFCSR_CSB1;
+ 	writel(value, REG(RTL_SPI_SFCSR));
+ }
+ 
+@@ -190,6 +192,7 @@ static const struct of_device_id realtek_rtl_spi_of_ids[] = {
+ 	{ .compatible = "realtek,rtl8391-spi" },
+ 	{ .compatible = "realtek,rtl8392-spi" },
+ 	{ .compatible = "realtek,rtl8393-spi" },
++	{ .compatible = "realtek,rtl9602c-spi" },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, realtek_rtl_spi_of_ids);
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 05008d937..eb87935b9 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -1065,14 +1065,15 @@ config RTD119X_WATCHDOG
+ 
+ config REALTEK_OTTO_WDT
+ 	tristate "Realtek Otto MIPS watchdog support"
+-	depends on MACH_REALTEK_RTL || COMPILE_TEST
++	depends on MACH_REALTEK_RTL || RTL9602C || COMPILE_TEST
+ 	depends on COMMON_CLK
+ 	select WATCHDOG_CORE
+-	default MACH_REALTEK_RTL
++	default MACH_REALTEK_RTL || RTL9602C
+ 	help
+ 	  Say Y here to include support for the watchdog timer on Realtek
+-	  RTL838x, RTL839x, RTL930x SoCs. This watchdog has pretimeout
+-	  notifications and system reset on timeout.
++	  RTL838x, RTL839x, RTL930x and RTL9602C SoCs. This watchdog has
++	  pretimeout notifications, except on the RTL9602C, and system reset
++	  on timeout.
+ 
+ 	  When built as a module this will be called realtek_otto_wdt.
+ 
+diff --git a/drivers/watchdog/realtek_otto_wdt.c b/drivers/watchdog/realtek_otto_wdt.c
+index 2c30ddd57..081043f43 100644
+--- a/drivers/watchdog/realtek_otto_wdt.c
++++ b/drivers/watchdog/realtek_otto_wdt.c
+@@ -183,7 +183,8 @@ static int otto_wdt_restart(struct watchdog_device *wdev, unsigned long reboot_m
+ 	u32 reset_mode;
+ 	u32 v;
+ 
+-	disable_irq(ctrl->irq_phase1);
++	if (ctrl->irq_phase1)
++		disable_irq(ctrl->irq_phase1);
+ 
+ 	switch (reboot_mode) {
+ 	case REBOOT_SOFT:
+@@ -235,6 +236,17 @@ static const struct watchdog_info otto_wdt_info = {
+ 		WDIOF_PRETIMEOUT,
+ };
+ 
++/*
++ * Without the phase 1 interrupt no pretimeout can be delivered. Phase 2 then
++ * keeps the one second it gets at probe.
++ */
++static const struct watchdog_info otto_wdt_info_nopretimeout = {
++	.identity = "Realtek Otto watchdog timer",
++	.options = WDIOF_KEEPALIVEPING |
++		WDIOF_MAGICCLOSE |
++		WDIOF_SETTIMEOUT,
++};
++
+ static int otto_wdt_probe_clk(struct otto_wdt_ctrl *ctrl)
+ {
+ 	struct clk *clk;
+@@ -291,6 +303,7 @@ static int otto_wdt_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct otto_wdt_ctrl *ctrl;
+ 	unsigned int max_tick_ms;
++	bool running;
+ 	int ret;
+ 
+ 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
+@@ -302,30 +315,44 @@ static int otto_wdt_probe(struct platform_device *pdev)
+ 	if (IS_ERR(ctrl->base))
+ 		return PTR_ERR(ctrl->base);
+ 
++	/*
++	 * A boot loader may start the watchdog to guard the kernel's boot.
++	 * Keep it running then, restarting its count, so that the watchdog
++	 * core feeds it until userspace opens the device.
++	 */
++	running = ioread32(ctrl->base + OTTO_WDT_REG_CTRL) & OTTO_WDT_CTRL_ENABLE;
++
+ 	/* Clear any old interrupts and reset initial state */
+ 	iowrite32(OTTO_WDT_INTR_PHASE_1 | OTTO_WDT_INTR_PHASE_2,
+ 			ctrl->base + OTTO_WDT_REG_INTR);
+-	iowrite32(OTTO_WDT_CTRL_DEFAULT, ctrl->base + OTTO_WDT_REG_CTRL);
++	if (running)
++		iowrite32(OTTO_WDT_CNTR_PING, ctrl->base + OTTO_WDT_REG_CNTR);
++	else
++		iowrite32(OTTO_WDT_CTRL_DEFAULT, ctrl->base + OTTO_WDT_REG_CTRL);
+ 
+ 	ret = otto_wdt_probe_clk(ctrl);
+ 	if (ret)
+ 		return ret;
+ 
+-	ctrl->irq_phase1 = platform_get_irq_byname(pdev, "phase1");
+-	if (ctrl->irq_phase1 < 0)
++	ctrl->irq_phase1 = platform_get_irq_byname_optional(pdev, "phase1");
++	if (ctrl->irq_phase1 == -ENXIO)
++		ctrl->irq_phase1 = 0;
++	else if (ctrl->irq_phase1 < 0)
+ 		return ctrl->irq_phase1;
+ 
+-	ret = devm_request_irq(dev, ctrl->irq_phase1, otto_wdt_phase1_isr, 0,
+-			"realtek-otto-wdt", ctrl);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "Failed to get IRQ for phase1\n");
++	if (ctrl->irq_phase1) {
++		ret = devm_request_irq(dev, ctrl->irq_phase1, otto_wdt_phase1_isr, 0,
++				       "realtek-otto-wdt", ctrl);
++		if (ret)
++			return dev_err_probe(dev, ret, "Failed to get IRQ for phase1\n");
++	}
+ 
+ 	ret = otto_wdt_probe_reset_mode(ctrl);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Invalid reset mode specified\n");
+ 
+ 	ctrl->wdev.parent = dev;
+-	ctrl->wdev.info = &otto_wdt_info;
++	ctrl->wdev.info = ctrl->irq_phase1 ? &otto_wdt_info : &otto_wdt_info_nopretimeout;
+ 	ctrl->wdev.ops = &otto_wdt_ops;
+ 
+ 	/*
+@@ -346,6 +373,15 @@ static int otto_wdt_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to set timeout\n");
+ 
++	/*
++	 * Count the new timeout from here: the count reached under the boot
++	 * loader's timeout may already exceed a shorter one.
++	 */
++	if (running) {
++		otto_wdt_ping(&ctrl->wdev);
++		set_bit(WDOG_HW_RUNNING, &ctrl->wdev.status);
++	}
++
+ 	return devm_watchdog_register_device(dev, &ctrl->wdev);
+ }
+ 
+@@ -354,6 +390,7 @@ static const struct of_device_id otto_wdt_ids[] = {
+ 	{ .compatible = "realtek,rtl8390-wdt" },
+ 	{ .compatible = "realtek,rtl9300-wdt" },
+ 	{ .compatible = "realtek,rtl9310-wdt" },
++	{ .compatible = "realtek,rtl9602c-wdt" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, otto_wdt_ids);
+diff --git a/fs/pstore/ram.c b/fs/pstore/ram.c
+index bc68b4de5..a00cd378d 100644
+--- a/fs/pstore/ram.c
++++ b/fs/pstore/ram.c
+@@ -26,6 +26,8 @@
+ #include "ram_internal.h"
+ 
+ #define RAMOOPS_KERNMSG_HDR "===="
++/* "===="(4), %lld(20), "."(1), %06lu(6), "-%c\n"(3), and the NUL */
++#define RAMOOPS_KERNMSG_HDR_MAX 36
+ #define MIN_MEM_SIZE 4096UL
+ 
+ static ulong record_size = MIN_MEM_SIZE;
+@@ -297,7 +299,7 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
+ static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
+ 				     struct pstore_record *record)
+ {
+-	char hdr[36]; /* "===="(4), %lld(20), "."(1), %06lu(6), "-%c\n"(3) */
++	char hdr[RAMOOPS_KERNMSG_HDR_MAX];
+ 	size_t len;
+ 
+ 	len = scnprintf(hdr, sizeof(hdr),
+@@ -835,10 +837,19 @@ static int ramoops_probe(struct platform_device *pdev)
+ 	/*
+ 	 * Since bufsize is only used for dmesg crash dumps, it
+ 	 * must match the size of the dprz record (after PRZ header
+-	 * and ECC bytes have been accounted for).
++	 * and ECC bytes have been accounted for), less the header
++	 * that ramoops_pstore_write() puts in front of the record:
++	 * a dump that fills bufsize would otherwise lose its end,
++	 * where kmsg_dump_get_buffer() puts the newest lines.
+ 	 */
+ 	if (cxt->pstore.flags & PSTORE_FLAGS_DMESG) {
+-		cxt->pstore.bufsize = cxt->dprzs[0]->buffer_size;
++		if (cxt->dprzs[0]->buffer_size <= RAMOOPS_KERNMSG_HDR_MAX) {
++			pr_err("record size too small for its header\n");
++			err = -EINVAL;
++			goto fail_clear;
++		}
++		cxt->pstore.bufsize = cxt->dprzs[0]->buffer_size -
++				      RAMOOPS_KERNMSG_HDR_MAX;
+ 		cxt->pstore.buf = kvzalloc(cxt->pstore.bufsize, GFP_KERNEL);
+ 		if (!cxt->pstore.buf) {
+ 			pr_err("cannot allocate pstore crash dump buffer\n");
+diff --git a/include/net/dsa.h b/include/net/dsa.h
+index 5cb456bf4..db32323b8 100644
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -55,6 +55,7 @@ struct tc_action;
+ #define DSA_TAG_PROTO_LAN937X_VALUE		27
+ #define DSA_TAG_PROTO_VSC73XX_8021Q_VALUE	28
+ #define DSA_TAG_PROTO_BRCM_LEGACY_FCS_VALUE	29
++#define DSA_TAG_PROTO_RTL9602C_VALUE		30
+ 
+ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_NONE		= DSA_TAG_PROTO_NONE_VALUE,
+@@ -87,6 +88,7 @@ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_RZN1_A5PSW	= DSA_TAG_PROTO_RZN1_A5PSW_VALUE,
+ 	DSA_TAG_PROTO_LAN937X		= DSA_TAG_PROTO_LAN937X_VALUE,
+ 	DSA_TAG_PROTO_VSC73XX_8021Q	= DSA_TAG_PROTO_VSC73XX_8021Q_VALUE,
++	DSA_TAG_PROTO_RTL9602C		= DSA_TAG_PROTO_RTL9602C_VALUE,
+ };
+ 
+ struct dsa_switch;
+@@ -958,6 +960,8 @@ struct dsa_switch_ops {
+ 				     const u8 *sel, int nsel);
+ 	int	(*port_get_apptrust)(struct dsa_switch *ds, int port, u8 *sel,
+ 				     int *nsel);
++	int	(*port_set_pcp_rewr)(struct dsa_switch *ds, int port,
++				     const u8 *pcp, u8 mapped);
+ 
+ 	/*
+ 	 * Suspend and resume
+diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
+index 596ab9791..16c809089 100644
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -32,6 +32,10 @@ struct flow_match_vlan {
+ 	struct flow_dissector_key_vlan *key, *mask;
+ };
+ 
++struct flow_match_num_of_vlans {
++	struct flow_dissector_key_num_of_vlans *key, *mask;
++};
++
+ struct flow_match_arp {
+ 	struct flow_dissector_key_arp *key, *mask;
+ };
+@@ -106,6 +110,8 @@ void flow_rule_match_vlan(const struct flow_rule *rule,
+ 			  struct flow_match_vlan *out);
+ void flow_rule_match_cvlan(const struct flow_rule *rule,
+ 			   struct flow_match_vlan *out);
++void flow_rule_match_num_of_vlans(const struct flow_rule *rule,
++				  struct flow_match_num_of_vlans *out);
+ void flow_rule_match_arp(const struct flow_rule *rule,
+ 			 struct flow_match_arp *out);
+ void flow_rule_match_ipv4_addrs(const struct flow_rule *rule,
+diff --git a/include/uapi/linux/if_link.h b/include/uapi/linux/if_link.h
+index 857b83a04..f1804789d 100644
+--- a/include/uapi/linux/if_link.h
++++ b/include/uapi/linux/if_link.h
+@@ -2009,4 +2009,95 @@ enum {
+ 
+ #define IFLA_OVPN_MAX	(__IFLA_OVPN_MAX - 1)
+ 
++/* GEM section */
++
++/**
++ * enum ifla_gem_direction - the directions a GEM port carries traffic in
++ * @IFLA_GEM_DIR_UPSTREAM: towards the OLT only
++ * @IFLA_GEM_DIR_DOWNSTREAM: from the OLT only
++ * @IFLA_GEM_DIR_BOTH: both ways
++ *
++ * The encoding of the direction attribute of the GEM port network CTP in
++ * ITU-T G.988 clause 9.2.3: bit 0 towards the OLT, bit 1 from it.
++ */
++enum ifla_gem_direction {
++	IFLA_GEM_DIR_UPSTREAM = 1,
++	IFLA_GEM_DIR_DOWNSTREAM = 2,
++	IFLA_GEM_DIR_BOTH = 3,
++};
++
++/*
++ * Attributes of the "gem" link kind: a GEM port of a PON ONU, stacked on
++ * the interface that carries the ONU's traffic (IFLA_LINK).
++ *
++ * IFLA_GEM_PORT_ID: u16, the GEM Port-ID, 0 to 4095, the width of the
++ *	Port-ID field of the GEM header (ITU-T G.984.3 clause 8.3.1).
++ *	Required.
++ * IFLA_GEM_DIRECTION: u8, an enum ifla_gem_direction; both ways if absent.
++ * IFLA_GEM_TCONT: u32, the index of the T-CONT that carries the port
++ *	upstream, counted from 0 and below the number of T-CONTs the "pon"
++ *	family reports. Several GEM ports may share a T-CONT. Required when
++ *	the direction includes upstream.
++ * IFLA_GEM_MULTICAST: flag, a multicast GEM port. Allowed only with
++ *	IFLA_GEM_DIR_DOWNSTREAM: a multicast GEM port carries downstream
++ *	traffic only (ITU-T G.988 clause 9.2.5).
++ *
++ * The upstream attributes of a port that carries upstream traffic, which a
++ * port of another direction may not be given: which of its VLANs' frames it
++ * takes, and how it is scheduled. Each may also be changed on an existing
++ * link; the attributes above may not.
++ *
++ * IFLA_GEM_PBITS: u8, the IEEE 802.1p priorities of the upstream frames the
++ *	port takes from the VLANs it carries, bit p for priority p; all eight
++ *	if absent. The GEM ports that carry one VLAN upstream take disjoint
++ *	priorities of it, as the GEM ports behind an IEEE 802.1p mapper do
++ *	(ITU-T G.988 clause 9.3.10).
++ *
++ * IFLA_GEM_QUEUE: u8, the port's upstream queue in its T-CONT, 0 the
++ *	highest priority and below the num-tcont-queues the "pon" family
++ *	reports; 0 if absent. The GEM ports of a T-CONT that name the same
++ *	queue share it.
++ * IFLA_GEM_WEIGHT: u8, 0 to schedule the queue by strict priority, the
++ *	default; 1 to 255 to give it that weight among the T-CONT's weighted
++ *	queues, as the weight of a priority queue (ITU-T G.988 clause
++ *	9.2.10). A T-CONT serves the committed rates of its queues first,
++ *	then its strict queues in order of priority, then its weighted queues
++ *	in proportion to their weights.
++ * IFLA_GEM_CIR: uint, the committed information rate of the port's
++ *	upstream traffic in bytes per second; 0, the default, for none.
++ * IFLA_GEM_PIR: uint, the peak information rate in bytes per second,
++ *	above which the port's upstream frames are dropped; 0, the default,
++ *	for no limit but the T-CONT's grants. Not below IFLA_GEM_CIR. The
++ *	rates of the ports that share a queue add up.
++ *
++ * The downstream attributes of a port that carries downstream traffic, which
++ * a port of the upstream direction may not be given. Each may also be changed
++ * on an existing link.
++ *
++ * IFLA_GEM_DS_RATE: uint, the rate in bytes per second above which the
++ *	port's downstream frames are dropped; 0, the default, for no limit.
++ * IFLA_GEM_DS_BURST: uint, how many bytes of the port's downstream frames
++ *	may pass at once above that rate, as the bucket of a token bucket; 0,
++ *	the default, for the MAC's own. Allowed only with a rate. A MAC may
++ *	round the rate and the burst to what it can set, and take a burst
++ *	below what its largest frame needs for that.
++ */
++enum {
++	IFLA_GEM_UNSPEC,
++	IFLA_GEM_PORT_ID,
++	IFLA_GEM_DIRECTION,
++	IFLA_GEM_TCONT,
++	IFLA_GEM_MULTICAST,
++	IFLA_GEM_QUEUE,
++	IFLA_GEM_WEIGHT,
++	IFLA_GEM_CIR,
++	IFLA_GEM_PIR,
++	IFLA_GEM_PBITS,
++	IFLA_GEM_DS_RATE,
++	IFLA_GEM_DS_BURST,
++	__IFLA_GEM_MAX,
++};
++
++#define IFLA_GEM_MAX	(__IFLA_GEM_MAX - 1)
++
+ #endif /* _UAPI_LINUX_IF_LINK_H */
+diff --git a/net/core/flow_offload.c b/net/core/flow_offload.c
+index bc5169482..9778e7875 100644
+--- a/net/core/flow_offload.c
++++ b/net/core/flow_offload.c
+@@ -97,6 +97,13 @@ void flow_rule_match_cvlan(const struct flow_rule *rule,
+ }
+ EXPORT_SYMBOL(flow_rule_match_cvlan);
+ 
++void flow_rule_match_num_of_vlans(const struct flow_rule *rule,
++				  struct flow_match_num_of_vlans *out)
++{
++	FLOW_DISSECTOR_MATCH(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS, out);
++}
++EXPORT_SYMBOL(flow_rule_match_num_of_vlans);
++
+ void flow_rule_match_arp(const struct flow_rule *rule,
+ 			 struct flow_match_arp *out)
+ {
+diff --git a/net/dsa/Kconfig b/net/dsa/Kconfig
+index 869cbe571..7c9b918cc 100644
+--- a/net/dsa/Kconfig
++++ b/net/dsa/Kconfig
+@@ -24,6 +24,14 @@ config NET_DSA_TAG_NONE
+ 	  Say Y or M if you want to enable support for switches which don't tag
+ 	  frames over the CPU port.
+ 
++config NET_DSA_TAG_RTL9602C
++	tristate "Tag driver for Realtek RTL9602C switches"
++	help
++	  Say Y or M if you want to enable support for the switch in Realtek
++	  RTL9602C SoCs. Its CPU tag travels in the DMA descriptors of the CPU
++	  port rather than in the frame, so this tag driver adds no bytes; it
++	  passes the destination port on to the CPU port driver.
++
+ config NET_DSA_TAG_AR9331
+ 	tristate "Tag driver for Atheros AR9331 SoC with built-in switch"
+ 	help
+diff --git a/net/dsa/Makefile b/net/dsa/Makefile
+index 555c07cfe..642a1a7f7 100644
+--- a/net/dsa/Makefile
++++ b/net/dsa/Makefile
+@@ -29,6 +29,7 @@ obj-$(CONFIG_NET_DSA_TAG_KSZ) += tag_ksz.o
+ obj-$(CONFIG_NET_DSA_TAG_LAN9303) += tag_lan9303.o
+ obj-$(CONFIG_NET_DSA_TAG_MTK) += tag_mtk.o
+ obj-$(CONFIG_NET_DSA_TAG_NONE) += tag_none.o
++obj-$(CONFIG_NET_DSA_TAG_RTL9602C) += tag_rtl9602c.o
+ obj-$(CONFIG_NET_DSA_TAG_OCELOT) += tag_ocelot.o
+ obj-$(CONFIG_NET_DSA_TAG_OCELOT_8021Q) += tag_ocelot_8021q.o
+ obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca.o
+diff --git a/net/dsa/user.c b/net/dsa/user.c
+index f59d66f09..95d7cc6fa 100644
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -1723,6 +1723,17 @@ static int dsa_user_setup_ft_block(struct dsa_switch *ds, int port,
+ 				   void *type_data)
+ {
+ 	struct net_device *conduit = dsa_port_to_conduit(dsa_to_port(ds, port));
++	int err = -EOPNOTSUPP;
++
++	/*
++	 * Offer the flow block to the switch first, for a switch that offloads
++	 * flows in an engine of its own; the conduit gets the offer only when
++	 * the switch declines it with -EOPNOTSUPP.
++	 */
++	if (ds->ops->port_setup_tc)
++		err = ds->ops->port_setup_tc(ds, port, TC_SETUP_FT, type_data);
++	if (err != -EOPNOTSUPP)
++		return err;
+ 
+ 	if (!conduit->netdev_ops->ndo_setup_tc)
+ 		return -EOPNOTSUPP;
+@@ -2437,6 +2448,72 @@ static int __maybe_unused dsa_user_dcbnl_ieee_delapp(struct net_device *dev,
+ 	}
+ }
+ 
++/* Give the switch the PCP rewrite map of @dev: for each priority with an
++ * entry in the rewrite table, the highest PCP mapped to it, the DEI in bit 3,
++ * and the set of priorities that have one.
++ */
++static int dsa_user_dcbnl_pcp_rewr_apply(struct net_device *dev)
++{
++	struct dcb_rewr_prio_pcp_map map = {};
++	struct dsa_port *dp = dsa_user_to_port(dev);
++	struct dsa_switch *ds = dp->ds;
++	u8 pcp[IEEE_8021QAZ_MAX_TCS] = {};
++	u8 mapped = 0;
++	int prio;
++
++	dcb_getrewr_prio_pcp_mask_map(dev, &map);
++	for (prio = 0; prio < IEEE_8021QAZ_MAX_TCS; prio++) {
++		if (!map.map[prio])
++			continue;
++		pcp[prio] = fls(map.map[prio]) - 1;
++		mapped |= BIT(prio);
++	}
++
++	return ds->ops->port_set_pcp_rewr(ds, dp->index, pcp, mapped);
++}
++
++static int __maybe_unused dsa_user_dcbnl_setrewr(struct net_device *dev,
++						 struct dcb_app *app)
++{
++	struct dsa_port *dp = dsa_user_to_port(dev);
++	struct dsa_switch *ds = dp->ds;
++	int err;
++
++	if (app->selector != DCB_APP_SEL_PCP || !ds->ops->port_set_pcp_rewr)
++		return -EOPNOTSUPP;
++
++	err = dcb_setrewr(dev, app);
++	if (err)
++		return err;
++
++	err = dsa_user_dcbnl_pcp_rewr_apply(dev);
++	if (err)
++		dcb_delrewr(dev, app);
++
++	return err;
++}
++
++static int __maybe_unused dsa_user_dcbnl_delrewr(struct net_device *dev,
++						 struct dcb_app *app)
++{
++	struct dsa_port *dp = dsa_user_to_port(dev);
++	struct dsa_switch *ds = dp->ds;
++	int err;
++
++	if (app->selector != DCB_APP_SEL_PCP || !ds->ops->port_set_pcp_rewr)
++		return -EOPNOTSUPP;
++
++	err = dcb_delrewr(dev, app);
++	if (err)
++		return err;
++
++	err = dsa_user_dcbnl_pcp_rewr_apply(dev);
++	if (err)
++		dcb_setrewr(dev, app);
++
++	return err;
++}
++
+ /* Pre-populate the DCB application priority table with the priorities
+  * configured during switch setup, which we read from hardware here.
+  */
+@@ -2530,6 +2607,8 @@ static const struct dcbnl_rtnl_ops __maybe_unused dsa_user_dcbnl_ops = {
+ 	.ieee_delapp		= dsa_user_dcbnl_ieee_delapp,
+ 	.dcbnl_setapptrust	= dsa_user_dcbnl_set_apptrust,
+ 	.dcbnl_getapptrust	= dsa_user_dcbnl_get_apptrust,
++	.dcbnl_setrewr		= dsa_user_dcbnl_setrewr,
++	.dcbnl_delrewr		= dsa_user_dcbnl_delrewr,
+ };
+ 
+ static void dsa_user_get_stats64(struct net_device *dev,

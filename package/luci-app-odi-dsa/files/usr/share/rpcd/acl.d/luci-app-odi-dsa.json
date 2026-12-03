@@ -1,0 +1,19 @@
+{
+	"luci-app-odi-dsa": {
+		"description": "ODI XPON pages on the open-dfp DSA stack: dsa-status, dsa-firmware, dsa-diag",
+		"read": {
+			"file": {
+				"/usr/sbin/dsa-status": [ "exec" ],
+				"/usr/sbin/dsa-firmware": [ "exec" ],
+				"/usr/sbin/dsa-diag": [ "exec" ],
+				"/tmp/odi-diag.tar.gz": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/dsa-firmware": [ "exec" ],
+				"/usr/sbin/dsa-diag": [ "exec" ]
+			}
+		}
+	}
+}

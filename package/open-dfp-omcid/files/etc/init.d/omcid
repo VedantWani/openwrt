@@ -1,0 +1,34 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# open-dfp omcid under procd. Starts at S91, before dsa-pon-boot (S92): omcid
+# must answer OMCI before the PON is brought up with `ifup pon`.
+START=91
+USE_PROCD=1
+
+OMCI_DEV=/dev/pon0omci0
+# Kept in tmpfs: a respawned daemon goes on with the MIB the OLT set up.
+MIB_FILE=/run/omcid/mib
+
+start_service() {
+	# Safe mode must not bring OMCI or the PON up; the trial guard and the
+	# management bridge are the point of that boot.
+	[ -e /var/run/safe-mode ] && {
+		echo "omcid: safe mode, not started" >&2
+		return 1
+	}
+	# No PON class device (no PON driver, openwrt-pon.off): do not start.
+	# dsa-pon-boot treats a missing omcid as a failure, not as success.
+	[ -c "$OMCI_DEV" ] || {
+		echo "omcid: $OMCI_DEV missing, not started" >&2
+		return 1
+	}
+	mkdir -p /run/omcid
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/omcid -d "$OMCI_DEV" -m "$MIB_FILE"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

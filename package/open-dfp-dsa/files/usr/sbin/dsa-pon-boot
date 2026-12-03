@@ -1,0 +1,111 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-pon-boot -- bring up the PON on the open-dfp DSA stack.
+#
+# Replaces odi-tools' odi-pon-boot. There are no /proc/odi_init verbs: the
+# switch is a DSA driver the kernel probes before netifd, and the PON MAC
+# starts activation from ifup pon (rtl9602c-main.c, port_enable). The open-dfp
+# omcid must be up first, because it answers OMCI while activation runs.
+#
+# Init order (OPENWRT-INTEGRATION.md s.1): dsa-config S19 -> netifd S20 ->
+# dsa-serial S25 -> omcid S91 -> this script S92.
+#
+# This script is deliberately not a trial guard: it never writes userland_ok.
+# The five-short-boot safe mode and the trial commit are odi-oss mechanisms
+# (concepts/openwrt-trial-boot); the DSA equivalent is a separate step.
+set -u
+
+PON_DEV=${PON_DEV:-/dev/pon0omci0}
+PON_NETDEV=${PON_NETDEV:-pon}
+PON_IF=${PON_IF:-pon}
+OMCID_OBJECT=${OMCID_OBJECT:-omcid}
+ONU_APPLY=${ONU_APPLY:-/usr/sbin/onu-apply}
+LOG=${LOG:-/var/log/dsa-pon-boot.log}
+KMSG=${KMSG:-/dev/kmsg}
+SAFE_FLAG=${SAFE_FLAG:-/var/run/safe-mode}
+PON_OFF_FLAG=${PON_OFF_FLAG:-/var/config/openwrt-pon.off}
+MODULES_OFF=${MODULES_OFF:-/var/config/modules.off}
+WAIT_S=${WAIT_S:-20}
+SLEEP=${SLEEP:-sleep}
+
+log() {
+	echo "dsa-pon-boot: $*" >> "$LOG" 2>/dev/null || true
+	echo "dsa-pon-boot: $*" > "$KMSG" 2>/dev/null || true
+}
+
+# Wait up to WAIT_S seconds for @1.
+wait_for() {
+	i=0
+	while [ "$i" -lt "$WAIT_S" ]; do
+		"$@" && return 0
+		$SLEEP 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+is_chardev() {
+	[ -c "$PON_DEV" ]
+}
+
+has_netdev() {
+	[ -d "/sys/class/net/$PON_NETDEV" ]
+}
+
+has_omcid() {
+	ubus -S list "$OMCID_OBJECT" >/dev/null 2>&1
+}
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+if [ -e "$SAFE_FLAG" ]; then
+	log "$SAFE_FLAG is set (safe mode); PON left down"
+	exit 0
+fi
+
+if [ -e "$PON_OFF_FLAG" ] || [ -e "$MODULES_OFF" ]; then
+	log "PON off flag is set; PON left down"
+	exit 0
+fi
+
+# omcid refuses to start without the OMCI character device; do not report a
+# PON bring-up when the stack the OLT talks to is not there. The QEMU gate
+# reads this line: it must name the device and must not look like a confirm.
+if ! wait_for is_chardev; then
+	log "no $PON_DEV after ${WAIT_S}s; PON left down (omcid has no OMCI device)"
+	exit 0
+fi
+
+if ! wait_for has_netdev; then
+	log "no $PON_NETDEV netdev after ${WAIT_S}s; PON left down"
+	exit 0
+fi
+
+if ! wait_for has_omcid; then
+	log "ubus object $OMCID_OBJECT did not appear after ${WAIT_S}s; PON left down"
+	exit 0
+fi
+
+# The PON driver takes the serial and PLOAM password from /run/onu-identity
+# (written by dsa-serial at S25), not from omcid. `onu-apply identity` gives
+# them through onu-nl and brings the link up; the ifup below keeps netifd's
+# state in step. Without onu-apply the driver never sees the identity.
+if [ -x "$ONU_APPLY" ]; then
+	if timeout 30 "$ONU_APPLY" identity; then
+		log "identity given to the PON driver"
+	else
+		log "onu-apply identity failed; serial/PLOAM may be missing"
+	fi
+else
+	log "no $ONU_APPLY; serial/PLOAM not given to the PON driver"
+fi
+
+# Activation starts in port_enable, which netifd reaches through ifup. The
+# interface is `proto none` (no address); its only job is to open the port.
+if timeout 30 ifup "$PON_IF"; then
+	log "$PON_IF up; activation started"
+else
+	log "ifup $PON_IF failed; PON left down"
+	exit 1
+fi

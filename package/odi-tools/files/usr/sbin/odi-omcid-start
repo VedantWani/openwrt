@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# First start without -r; a procd respawn gets -r so omcid removes the
+# bridge connections the previous run left in the switch.
+#
+# /var/config/omci-dryrun.on starts omcid without -a: it receives and stores
+# the OLT's MIB and answers every Set/Create with success, but sends nothing
+# to the driver, so the switch and the datapath are left alone. Use it to read
+# what an OLT provisions before letting it touch the stick; remove the flag and
+# restart omcid to apply again.
+MARKER=${MARKER:-/var/run/omcid.started}
+APPLY=-a
+[ -e /var/config/omci-dryrun.on ] && APPLY=
+
+if [ -e "$MARKER" ]; then
+	exec /bin/omcid $APPLY -d -r
+fi
+: > "$MARKER" 2>/dev/null || true
+exec /bin/omcid $APPLY -d

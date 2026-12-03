@@ -1,0 +1,109 @@
+--- a/drivers/net/ethernet/odi/odi_switch.c
++++ b/drivers/net/ethernet/odi/odi_switch.c
+@@ -269,6 +269,36 @@ static const struct kernel_param_ops odi
+ module_param_cb(pon_isolate, &odi_switch_pon_isolate_param_ops, &odi_sw_pon_isolate, 0644);
+ MODULE_PARM_DESC(pon_isolate, "never forward a frame from the PON port to the CPU, nor one from the CPU to the PON by lookup (default: yes; no leaves the port isolation open, as stock)");
+ 
++/* odi_switch.us_buf_pages: caps the upstream PON buffer's global ON
++ * threshold (odi_switch_dal.h); 0, the default, is stock. On the command line
++ * it takes effect with the first upstream flow; written to
++ * /sys/module/odi_switch/parameters/us_buf_pages it is applied at once if the
++ * platform settings have run and the thresholds have been written before.
++ * Reads give the value written, not the clamped one in the register.
++ */
++static int odi_switch_us_buf_pages_param_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int pages;
++	int rc;
++
++	rc = kstrtouint(val, 0, &pages);
++	if (rc)
++		return rc;
++	mutex_lock(&odi_switch_lock);
++	odi_sw_us_buf_pages = pages;
++	if (odi_switch_platform_done)
++		odi_sw_ponq_glb_th_reapply();
++	mutex_unlock(&odi_switch_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops odi_switch_us_buf_pages_param_ops = {
++	.set = odi_switch_us_buf_pages_param_set,
++	.get = param_get_uint,
++};
++module_param_cb(us_buf_pages, &odi_switch_us_buf_pages_param_ops, &odi_sw_us_buf_pages, 0644);
++MODULE_PARM_DESC(us_buf_pages, "cap on the upstream PON buffer's global ON threshold, 2000 to the stock value (default: 0, stock)");
++
+ /* odi_switch.ds_sched: whether cmd 23 schedules the UNI's downstream queues
+  * (docs/SWITCH.md#downstream-queues): strict or weighted, and the weight,
+  * from the OLT's class 277 rows. On by default; N leaves the queues as the
+--- a/drivers/net/ethernet/odi/odi_switch_dal.h
++++ b/drivers/net/ethernet/odi/odi_switch_dal.h
+@@ -254,6 +254,19 @@ void odi_sw_ponq_sidvalid_set(uint32_t s
+ void odi_sw_ponq_sid2qid_set(uint32_t sid, uint32_t pq);
+ void odi_sw_ponq_glb_th_set(uint32_t nflows);
+ 
++/* A cap on the global ON threshold, in the register's units: 0 (the default)
++ * leaves the stock values and writes; else ON is the cap held between 2000
++ * and the stock ON for the flow count, and OFF is ON - 160. The kernel
++ * parameter odi_switch.us_buf_pages (odi_switch.c) sets it.
++ */
++extern unsigned int odi_sw_us_buf_pages;
++
++/* Writes the thresholds again for the flow count of the last
++ * odi_sw_ponq_glb_th_set(); nothing before the first one. The caller holds
++ * odi_switch_lock.
++ */
++void odi_sw_ponq_glb_th_reapply(void);
++
+ /* /proc/odi_gpon/ponq: the upstream PON queue block read back, every
+  * T-CONT (16 data, 17 with the OMCC's), every queue (65) and every flow
+  * (64, 65 with the OMCC's 64), as the registers hold them: a rate is the
+--- a/drivers/net/ethernet/odi/odi_switch_qos.c
++++ b/drivers/net/ethernet/odi/odi_switch_qos.c
+@@ -328,6 +328,11 @@ void odi_sw_ponq_read(struct odi_sw_ponq
+ 	}
+ }
+ 
++unsigned int odi_sw_us_buf_pages;
++
++/* The flow count of the last threshold write; 0 until there has been one. */
++static uint32_t ponq_glb_nflows;
++
+ void odi_sw_ponq_glb_th_set(uint32_t nflows)
+ {
+ 	uint32_t step = (odi_reg_read(ponq_off(ODI_SW_PONQ_SID_RPV_TH)) >> ODI_SW_PONQ_TH_ON_SHIFT) &
+@@ -337,12 +342,33 @@ void odi_sw_ponq_glb_th_set(uint32_t nfl
+ 
+ 	if (nflows == 0U)
+ 		nflows = 1U;
++	ponq_glb_nflows = nflows;
+ 	drop = (nflows - 1U) * step;
+ 	if (drop <= ODI_SW_PONQ_GLB_ON_BASE - ODI_SW_PONQ_GLB_ON_FLOOR) {
+ 		on = ODI_SW_PONQ_GLB_ON_BASE - drop;
+ 		off = ODI_SW_PONQ_GLB_OFF_BASE - drop;
+ 	}
++	if (odi_sw_us_buf_pages != 0U) {
++		/* The cap only lowers the stock ON, never below the floor. */
++		if (odi_sw_us_buf_pages < on)
++			on = odi_sw_us_buf_pages > ODI_SW_PONQ_GLB_ON_FLOOR ?
++			     odi_sw_us_buf_pages : ODI_SW_PONQ_GLB_ON_FLOOR;
++		off = on - (ODI_SW_PONQ_GLB_ON_BASE - ODI_SW_PONQ_GLB_OFF_BASE);
++		/* One write for both fields: a large step down written ON
++		 * first would leave OFF above ON in between.
++		 */
++		ponq_rmw(ODI_SW_PONQ_SID_GLB_TH,
++			 (ODI_SW_PONQ_TH_MASK << ODI_SW_PONQ_TH_ON_SHIFT) | ODI_SW_PONQ_TH_MASK,
++			 (on << ODI_SW_PONQ_TH_ON_SHIFT) | off);
++		return;
++	}
+ 	ponq_rmw(ODI_SW_PONQ_SID_GLB_TH, ODI_SW_PONQ_TH_MASK << ODI_SW_PONQ_TH_ON_SHIFT,
+ 		 on << ODI_SW_PONQ_TH_ON_SHIFT);
+ 	ponq_rmw(ODI_SW_PONQ_SID_GLB_TH, ODI_SW_PONQ_TH_MASK, off);
+ }
++
++void odi_sw_ponq_glb_th_reapply(void)
++{
++	if (ponq_glb_nflows != 0U)
++		odi_sw_ponq_glb_th_set(ponq_glb_nflows);
++}

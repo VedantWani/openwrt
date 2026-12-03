@@ -1,0 +1,94 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-switch-boot -- the switch SDK-init verbs odi-oss rcS writes to
+# /proc/odi_init BEFORE the network (rootfs/skeleton/etc/init.d/rcS: "without
+# them no frame passes between the CPU port and the host port"), then the host
+# SerDes mode that network.sh sets first. Run synchronously from
+# /etc/init.d/odi-switch, before netifd.
+#
+# The order is the stock firmware's and must not change. `ponmac` has to come
+# before the PON steps odi-pon-boot runs later: a `gpon` replay without it
+# hangs the SoC bus (hard hang, only a power cycle recovers it).
+set -u
+
+ODI_INIT=${ODI_INIT:-/proc/odi_init}
+HOST_SERDES_SH=${HOST_SERDES_SH:-/etc/scripts/host-serdes.sh}
+LOG=${LOG:-/var/log/odi-pon.log}
+KMSG=${KMSG:-/dev/kmsg}
+HSCONF=${HSCONF:-/var/config/lastgood_hs.xml}
+TRACE_FLAG=${TRACE_FLAG:-/var/config/openwrt-trace.on}
+TRACE_LOG=${TRACE_LOG:-/var/config/openwrt-trace.log}
+STEPS="intr irq switch svlan stp oam acl qos sec rate classify stat trunk l2 vlan port mirror cpu rldp trap gpio time ponmac"
+
+log() {
+	echo "odi-switch: $*" >> "$LOG" 2>/dev/null || true
+	echo "odi-switch: $*" > "$KMSG" 2>/dev/null || true
+}
+
+# Opt-in hang locator: a power cycle wipes the ramlog, so with the flag file
+# present each stage is written to flash and synced BEFORE it runs; the last
+# line is where a hard hang stopped.
+trace() {
+	[ -e "$TRACE_FLAG" ] || return 0
+	echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$TRACE_LOG" 2>/dev/null
+	sync
+}
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+if [ ! -w "$ODI_INIT" ]; then
+	log "no writable $ODI_INIT; odi drivers are not in this kernel"
+	exit 0
+fi
+
+failed=0
+trace "switch steps begin"
+for step in $STEPS; do
+	trace "step $step"
+	# Same write odi-oss rcS makes: echo's one line. The braces keep the
+	# shell's own redirect/write error text off the console.
+	if ! { echo "$step" > "$ODI_INIT"; } 2>/dev/null; then
+		log "step $step refused"
+		failed=$((failed + 1))
+	fi
+done
+log "switch steps done, $failed refused"
+trace "switch steps done, $failed refused"
+
+if [ -x "$HOST_SERDES_SH" ] || [ -r "$HOST_SERDES_SH" ]; then
+	trace "host-serdes boot"
+	if timeout 60 sh "$HOST_SERDES_SH" boot >> "$LOG" 2>&1; then
+		log "host-serdes boot done"
+	else
+		log "host-serdes boot failed"
+	fi
+fi
+
+# The driver gives every netdev a random placeholder MAC and leaves the real
+# one to userland (odi_nic.c "network.sh sets the real one"; odi-oss network.sh
+# does it before the link comes up). Without it the stick answers on a MAC
+# nobody has cached, and the far end's old ARP entry sends frames the switch
+# drops. ELAN_MAC_ADDR is stored without separators. eth0 stays up and outside
+# the bridge; only eth0.2 (the host port) is bridged, see /etc/config/network.
+RAW=$(sed -n 's/.*Name="ELAN_MAC_ADDR" Value="\([0-9a-fA-F]*\)".*/\1/p' "$HSCONF" 2>/dev/null | head -n 1)
+if [ "${#RAW}" -eq 12 ]; then
+	MAC=$(echo "$RAW" | sed 's/../&:/g; s/:$//')
+	for dev in eth0 eth0.2; do
+		[ -d "/sys/class/net/$dev" ] || [ -n "${FAKE_NET:-}" ] || continue
+		trace "mac $dev $MAC"
+		ip link set dev "$dev" down 2>/dev/null
+		if ip link set dev "$dev" address "$MAC" 2>/dev/null; then
+			log "$dev mac $MAC"
+		else
+			log "$dev: could not set mac $MAC"
+		fi
+		[ "$dev" = eth0 ] && ip link set dev eth0 up 2>/dev/null
+	done
+else
+	log "no ELAN_MAC_ADDR in $HSCONF; the driver's random MACs stand"
+fi
+
+trace "odi-switch done"
+{ : > /var/run/odi-switch.done; } 2>/dev/null || true
+exit 0

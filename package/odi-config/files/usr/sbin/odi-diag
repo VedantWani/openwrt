@@ -1,0 +1,307 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-diag bundle
+# odi-diag status
+# odi-diag services
+#
+# bundle  Collect a support bundle and print its path. The only file written is
+#         the archive (default /tmp/odi-diag.tar.gz); the working directory is
+#         removed on exit. Exits nonzero if the archive could not be written.
+# status  Print path=... and exists=yes|no for the archive.
+# services  One-screen answer to "do the services work": the ONU state and
+#         ONU-ID, MIB sync, the provision counters (services, GEM ports,
+#         T-CONTs, VLANs) and the VLAN handling. Exits 0 only when the line is
+#         in service (O5) with at least one service, 1 otherwise, so it can
+#         gate a test. Read-only.
+#
+# Archive layout: everything sits under a top-level odi-diag/ directory.
+#   proc/odi_gpon/status  proc/odi_omci  proc/odi_wdt/clients
+#   proc/odi_wdt/userland_ok
+#   omcli/{state,provision,conn,vlan,ident}.txt
+#   diag/{pon_transceiver,gpon_alarm_status,gpon_onu_state}.txt
+#   log/omcid.log  log/omcid-unknown.txt      (last 1000 lines when longer)
+#   config/odi.conf  config/lastgood.xml  config/lastgood_hs.xml  (redacted)
+#   SUMMARY.txt
+#
+# Every external command is bounded by `timeout 5` with stdin closed.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+# DSA image: the open-dfp backend replaces the odi-oss one. Dispatch
+# before any odi-oss /proc or omcli work, so the existing LuCI views
+# keep their paths (odi-status/odi-diag/odi-firmware) on both images.
+if [ -x /usr/sbin/dsa-diag ]; then exec /usr/sbin/dsa-diag "$@"; fi
+
+OUT=${ODI_DIAG_OUT:-/tmp/odi-diag.tar.gz}
+CFG=${ODI_DIAG_CFG:-/var/config}
+LOGDIR=${ODI_DIAG_LOGDIR:-/var/log}
+OMCLI=${OMCLI:-/bin/omcli}
+DIAG=${DIAG:-diag}
+VERSION_FILE=${ODI_DIAG_VERSION:-/etc/version}
+CMDLINE=${PROC_CMDLINE:-/proc/cmdline}
+PROC_MTD=${PROC_MTD:-/proc/mtd}
+ODI_GPON_STATUS=${ODI_GPON_STATUS:-/proc/odi_gpon/status}
+
+WORK=
+cleanup() {
+	[ -n "$WORK" ] && rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+usage() {
+	echo "usage: odi-diag bundle | odi-diag status | odi-diag services" >&2
+	exit 2
+}
+
+# cap FILE DEST: copy a readable file, or record that it is missing
+cap() {
+	mkdir -p "$(dirname "$2")"
+	if [ -r "$1" ]; then
+		timeout 5 cat "$1" >"$2" 2>/dev/null
+	else
+		echo "missing: $1" >"$2"
+	fi
+}
+
+# capt DEST CMD...: run CMD bounded by 5 s with stdin closed, output to DEST
+capt() {
+	dest=$1
+	shift
+	mkdir -p "$(dirname "$dest")"
+	timeout 5 "$@" </dev/null >"$dest" 2>&1
+}
+
+# tailcap FILE DEST: the whole file, or its last 1000 lines when longer
+tailcap() {
+	mkdir -p "$(dirname "$2")"
+	if [ -r "$1" ]; then
+		lines=$(wc -l <"$1" 2>/dev/null | tr -d ' ')
+		if [ "${lines:-0}" -gt 1000 ]; then
+			tail -n 1000 "$1" >"$2" 2>/dev/null
+		else
+			cat "$1" >"$2" 2>/dev/null
+		fi
+	else
+		echo "missing: $1" >"$2"
+	fi
+}
+
+# Redaction, shared by odi.conf and the XML files.
+#   redact(name, value): names containing a secret word get REDACTED; the
+#   identifiers GPON_SN, ELAN_MAC_ADDR and LOID keep only their last four
+#   characters.
+REDACT_AWK='
+function mask(v) {
+	if (v == "") return ""
+	if (length(v) > 4) return "****" substr(v, length(v) - 3)
+	return "****"
+}
+function redact(nm, val,   u) {
+	u = toupper(nm)
+	if (u ~ /PASS|PWD|PSK|SECRET|TOKEN|KEY|COMMUNITY|CRED/) return "REDACTED"
+	if (u == "GPON_SN" || u == "ELAN_MAC_ADDR" || u == "LOID") return mask(val)
+	return val
+}
+'
+
+# redact_conf SRC DEST: KEY=value lines; other lines pass through unchanged
+redact_conf() {
+	mkdir -p "$(dirname "$2")"
+	if [ ! -r "$1" ]; then
+		echo "missing: $1" >"$2"
+		return 0
+	fi
+	awk "$REDACT_AWK"'
+	/^[A-Za-z_][A-Za-z0-9_]*=/ {
+		i = index($0, "=")
+		k = substr($0, 1, i - 1)
+		print k "=" redact(k, substr($0, i + 1))
+		next
+	}
+	{ print }
+	' "$1" >"$2" 2>/dev/null
+}
+
+# redact_xml SRC DEST: <Value Name="N" Value="V"/> lines with the same rules
+redact_xml() {
+	mkdir -p "$(dirname "$2")"
+	if [ ! -r "$1" ]; then
+		echo "missing: $1" >"$2"
+		return 0
+	fi
+	awk "$REDACT_AWK"'
+	{
+		line = $0
+		i = index(line, "Name=\"")
+		if (i == 0) { print; next }
+		s = substr(line, i + 6)
+		j = index(s, "\"")
+		if (j == 0) { print; next }
+		nm = substr(s, 1, j - 1)
+		rest = substr(s, j + 1)
+		k = index(rest, "Value=\"")
+		if (k == 0) { print; next }
+		head = substr(line, 1, length(line) - length(rest))
+		pre = substr(rest, 1, k + 6)
+		v = substr(rest, k + 7)
+		q = index(v, "\"")
+		if (q == 0) { print; next }
+		val = substr(v, 1, q - 1)
+		tl = substr(v, q)
+		print head pre redact(nm, val) tl
+	}
+	' "$1" >"$2" 2>/dev/null
+}
+
+# running_slot: 0 or 1 when the root= device on the kernel command line names
+# the r0 or r1 partition, empty otherwise. Same rule as slot-state.sh.
+running_slot() {
+	root=$(sed -n 's/.*root=31:\([0-9]*\).*/\1/p' "$CMDLINE" 2>/dev/null)
+	[ -n "$root" ] || return 0
+	r0=$(sed -n 's/^mtd\([0-9]*\): .*"r0"$/\1/p' "$PROC_MTD" 2>/dev/null)
+	r1=$(sed -n 's/^mtd\([0-9]*\): .*"r1"$/\1/p' "$PROC_MTD" 2>/dev/null)
+	[ "$root" = "$r0" ] && echo 0
+	[ "$root" = "$r1" ] && echo 1
+	return 0
+}
+
+# optics_lines FILE: the transceiver lines we know, nothing else
+optics_lines() {
+	[ -r "$1" ] || return 0
+	awk '
+		{ sub(/^[ \t]+/, "") }
+		/^(Vendor Name|Part Number|Temperature|Voltage|Bias Current|Tx Power|Rx Power):/ {
+			sub(/[ \t\r]+$/, "")
+			print
+		}' "$1"
+}
+
+# provision_counts FILE: the key=N counts from `omcli provision`, one per line
+provision_counts() {
+	[ -r "$1" ] || return 0
+	awk '
+		{
+			for (i = 1; i <= NF; i++) {
+				n = index($i, "=")
+				if (n && substr($i, 1, n - 1) ~ /^(rows|tconts|gem_ports|vlans|traffic_descriptors|services|mib_data_sync)$/)
+					print "  " $i
+			}
+		}' "$1"
+}
+
+write_summary() {
+	s="$1/SUMMARY.txt"
+	slot=$(running_slot)
+	{
+		echo "odi-diag summary"
+		echo "generated: $(date 2>/dev/null)"
+		echo "uptime: $(cut -d' ' -f1 /proc/uptime 2>/dev/null) s"
+		echo "version: $(timeout 5 cat "$VERSION_FILE" 2>/dev/null | head -n 1)"
+		echo "running_slot: ${slot:-unknown}"
+		echo "cmdline: $(timeout 5 cat "$CMDLINE" 2>/dev/null)"
+		echo
+		echo "service counts (omcli provision):"
+		provision_counts "$1/omcli/provision.txt"
+		conns=$(grep -c . "$1/omcli/conn.txt" 2>/dev/null)
+		echo "connections: ${conns:-0}"
+		echo
+		echo "optics (diag pon get transceiver all):"
+		optics_lines "$1/diag/pon_transceiver.txt"
+		echo
+		echo "alarm status:"
+		timeout 5 cat "$1/diag/gpon_alarm_status.txt" 2>/dev/null | head -n 50
+	} >"$s" 2>/dev/null
+}
+
+bundle() {
+	WORK=$(mktemp -d /tmp/odi-diag.work.XXXXXX) || {
+		echo "odi-diag: cannot create a work directory" >&2
+		exit 1
+	}
+	D="$WORK/odi-diag"
+	mkdir -p "$D"
+
+	# kernel and driver state
+	cap /proc/odi_gpon/status "$D/proc/odi_gpon/status"
+	cap /proc/odi_omci "$D/proc/odi_omci"
+	cap /proc/odi_wdt/clients "$D/proc/odi_wdt/clients"
+	cap /proc/odi_wdt/userland_ok "$D/proc/odi_wdt/userland_ok"
+
+	# omcli views
+	for sub in state provision conn vlan ident; do
+		capt "$D/omcli/$sub.txt" "$OMCLI" "$sub"
+	done
+
+	# diag views
+	capt "$D/diag/pon_transceiver.txt" "$DIAG" pon get transceiver all
+	capt "$D/diag/gpon_alarm_status.txt" "$DIAG" gpon get alarm-status
+	capt "$D/diag/gpon_onu_state.txt" "$DIAG" gpon get onu-state
+
+	# logs
+	tailcap "$LOGDIR/omcid.log" "$D/log/omcid.log"
+	tailcap "$LOGDIR/omcid-unknown.txt" "$D/log/omcid-unknown.txt"
+
+	# configuration, secrets removed
+	redact_conf "$CFG/odi.conf" "$D/config/odi.conf"
+	redact_xml "$CFG/lastgood.xml" "$D/config/lastgood.xml"
+	redact_xml "$CFG/lastgood_hs.xml" "$D/config/lastgood_hs.xml"
+
+	write_summary "$D"
+
+	rm -f "$OUT"
+	if ! tar -C "$WORK" -czf "$OUT" odi-diag; then
+		rm -f "$OUT"
+		echo "odi-diag: tar failed" >&2
+		exit 1
+	fi
+	echo "$OUT"
+}
+
+services() {
+	state=$(sed -n 's/^state \([0-9]*\) (O\([0-9]*\)).*/\2/p' "$ODI_GPON_STATUS" 2>/dev/null | head -n 1)
+	onu=$(sed -n 's/^onu_id //p' "$ODI_GPON_STATUS" 2>/dev/null | head -n 1)
+	prov=$(timeout 10 "$OMCLI" provision 2>/dev/null | head -n 1)
+	st=$(timeout 10 "$OMCLI" state 2>/dev/null)
+	svc=$(echo "$prov" | sed -n 's/.*services=\([0-9]*\).*/\1/p')
+	printf 'onu_state   O%s\n' "${state:-?}"
+	printf 'onu_id      %s\n' "${onu:-?}"
+	printf 'mib_sync    %s\n' "$(echo "$st" | sed -n 's/^mib sync *: *//p' | head -n 1)"
+	printf 'reregister  %s\n' "$(echo "$st" | sed -n 's/^reregister *: *//p' | head -n 1)"
+	printf 'provision   %s\n' "${prov:-unavailable (omcid not running?)}"
+	printf 'vlan        %s\n' "$(timeout 10 "$OMCLI" vlan 2>/dev/null | grep -E '^vlan (mode|vid)' | tr '\n' ' ')"
+	if [ "$state" = 5 ] && [ "${svc:-0}" -gt 0 ] 2>/dev/null; then
+		echo "services: ok (line in service, $svc provisioned)"
+		return 0
+	fi
+	echo "services: not up (state O${state:-?}, services ${svc:-0})"
+	return 1
+}
+
+status() {
+	echo "path=$OUT"
+	if [ -f "$OUT" ]; then
+		echo "exists=yes"
+	else
+		echo "exists=no"
+	fi
+}
+
+case "${1:-}" in
+bundle)
+	[ $# -eq 1 ] || usage
+	bundle
+	;;
+status)
+	[ $# -eq 1 ] || usage
+	status
+	;;
+services)
+	[ $# -eq 1 ] || usage
+	services
+	;;
+*)
+	usage
+	;;
+esac

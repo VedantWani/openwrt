@@ -1,0 +1,264 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-serial -- write the identity open-dfp omcid reads, from the odi store.
+#
+# Runs at S25, before omcid (S91) reads /run/omcid/identity once at start.
+# The LuCI page saves the identity keys through odi-settings into the
+# /var/config store: odi.conf (KEY=value lines) and lastgood.xml and
+# lastgood_hs.xml (<V Name="KEY" Value="..."/> entries). This script maps them
+# to the key=value lines hw_kernel.c reads. The mapping is the one in
+# openwrt-port/dsa-port/IDENTITY-WRITER.md. The patched ponid holds the same
+# table, and is used when it is installed (see ponid_ok).
+#
+# Rules, the same as the patched ponid:
+#  - vendor_id is the ONU_VENDOR_ID value, exactly four printable ASCII. Absent
+#    or bad: no vendor_id line. The serial prefix is never used in its place.
+#  - The gated keys (vendor_id, omcc_version, vendor_product_code, sw_version0,
+#    sw_version1) count only while the identity switch file exists. Existence
+#    is the switch, not the file's size.
+#  - LOID_OLD wins when it differs from LOID. LOID_PASSWD_OLD (lastgood_hs.xml)
+#    is the password then.
+#  - GPON_PLOAM_PASSWD never goes into the file (omcid must not see it).
+#  - No default values. An absent key gives no line.
+#
+# Environment (tests override these; production uses the defaults):
+#   DSA_SERIAL_STORE   store directory        (/var/config)
+#   DSA_SERIAL_OUT     identity file written  (/run/omcid/identity)
+#   DSA_SERIAL_ONU_OUT full identity written  (/run/onu-identity)
+#   DSA_SERIAL_GATE    identity switch file   (/var/config/omci-identity.on)
+#   DSA_SERIAL_PONID   ponid binary           (/usr/sbin/ponid)
+#   DSA_SERIAL_SOURCE  auto | ponid | shell   (auto)
+#   DSA_SERIAL_SKIP    skip flag file         (/var/config/dsa-serial.off)
+#
+# Messages go to stderr, and never contain a value: a vendor, a serial or a
+# password is not logged, only the name of the key.
+set -u
+LC_ALL=C
+export LC_ALL
+
+STORE=${DSA_SERIAL_STORE:-/var/config}
+OUT=${DSA_SERIAL_OUT:-/run/omcid/identity}
+ONU_OUT=${DSA_SERIAL_ONU_OUT:-/run/onu-identity}
+GATE=${DSA_SERIAL_GATE:-/var/config/omci-identity.on}
+PONID=${DSA_SERIAL_PONID:-/usr/sbin/ponid}
+SOURCE=${DSA_SERIAL_SOURCE:-auto}
+SKIP=${DSA_SERIAL_SKIP:-/var/config/dsa-serial.off}
+
+ODI=$STORE/odi.conf
+PON=$STORE/lastgood.xml
+UNIT=$STORE/lastgood_hs.xml
+
+# The keys of the identity file, in the order they are written. Anything else
+# a source prints (ponid prints model, tm_option, ploam_password, ...) is dropped.
+KEYS="vendor_id serial version equipment_id omcc_version vendor_product_code sw_version0 sw_version1 loid loid_password"
+
+log() {
+	echo "dsa-serial: $*" >&2
+}
+
+# The value of KEY on its own line KEY=value of odi.conf; empty when absent.
+odi_get() {
+	[ -r "$ODI" ] || return 0
+	awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$ODI"
+}
+
+# The value of NAME in the XML file $1, from its Name="NAME" Value="..."
+# entry; empty when absent or without a value.
+xml_get() {
+	[ -r "$1" ] || return 0
+	awk -v k="$2" '
+	{
+		pat = "Name=\"" k "\""
+		i = index($0, pat)
+		if (i == 0)
+			next
+		rest = substr($0, i + length(pat))
+		j = index(rest, "Value=\"")
+		if (j == 0)
+			exit
+		v = substr(rest, j + 7)
+		e = index(v, "\"")
+		if (e == 0)
+			exit
+		print substr(v, 1, e - 1)
+		exit
+	}' "$1"
+}
+
+# NAME ($3) from the XML file $1, and when that is empty from the file $2:
+# the order odi-oss reads either file in.
+xml_either() {
+	v=$(xml_get "$1" "$3")
+	[ -n "$v" ] || v=$(xml_get "$2" "$3")
+	printf '%s\n' "$v"
+}
+
+# The identity switch: the existence of the file, as the odi-oss firmware reads it.
+gate_on() {
+	[ -e "$GATE" ]
+}
+
+# A value shorter than the 128 bytes the factory reader takes; longer is absent.
+short() {
+	[ "${#1}" -lt 128 ]
+}
+
+# Whether ponid is the patched writer. The unpatched one maps vendor_id to
+# PON_VENDOR_ID and prints ploam_password, so it is not used.
+ponid_ok() {
+	[ -x "$PONID" ] && grep -q ONU_VENDOR_ID "$PONID" 2>/dev/null
+}
+
+# The identity lines from the store, by the mapping of IDENTITY-WRITER.md.
+shell_lines() {
+	serial=$(xml_either "$UNIT" "$PON" GPON_SN)
+	version=$(odi_get ONU_HW_VERSION)
+	[ -n "$version" ] || version=$(xml_either "$UNIT" "$PON" HW_HWVER)
+	equipment=$(xml_either "$UNIT" "$PON" GPON_ONU_MODEL)
+	[ -n "$equipment" ] || equipment=$(xml_either "$UNIT" "$PON" HW_CWMP_PRODUCTCLASS)
+
+	loid_cur=$(xml_either "$PON" "$UNIT" LOID)
+	loid_old=$(xml_either "$PON" "$UNIT" LOID_OLD)
+	if [ "$loid_cur" = "$loid_old" ]; then
+		loid=$loid_cur
+		loid_pw=$(xml_either "$PON" "$UNIT" LOID_PASSWD)
+	else
+		loid=$loid_old
+		loid_pw=$(xml_get "$UNIT" LOID_PASSWD_OLD)
+	fi
+
+	printf 'serial=%s\n' "$serial"
+	printf 'version=%s\n' "$version"
+	printf 'equipment_id=%s\n' "$equipment"
+	printf 'loid=%s\n' "$loid"
+	printf 'loid_password=%s\n' "$loid_pw"
+	# PLOAM stays out of the omcid file (filter), but the PON driver needs it.
+	printf 'ploam_password=%s\n' "$(xml_either "$PON" "$UNIT" GPON_PLOAM_PASSWD)"
+	if gate_on; then
+		printf 'vendor_id=%s\n' "$(odi_get ONU_VENDOR_ID)"
+		printf 'omcc_version=%s\n' "$(xml_either "$PON" "$UNIT" OMCC_VER)"
+		printf 'vendor_product_code=%s\n' "$(xml_either "$PON" "$UNIT" OMCI_VENDOR_PRODUCT_CODE)"
+		printf 'sw_version0=%s\n' "$(xml_either "$PON" "$UNIT" OMCI_SW_VER1)"
+		printf 'sw_version1=%s\n' "$(xml_either "$PON" "$UNIT" OMCI_SW_VER2)"
+	else
+		log "identity switch $GATE is off: gated keys are not read"
+	fi
+}
+
+# The identity lines of the patched ponid, which reads the same store off the
+# raw partition. It gets the same switch file.
+ponid_lines() {
+	PONID_IDENTITY_FLAG=$GATE "$PONID" 2>/dev/null
+}
+
+# The identity lines from the chosen source. In auto mode the patched ponid is
+# used, and the store when it prints nothing.
+identity_lines() {
+	case $SOURCE in
+	shell)
+		shell_lines
+		return 0
+		;;
+	ponid)
+		if ! ponid_ok; then
+			log "DSA_SERIAL_SOURCE=ponid but $PONID is not the patched writer"
+			return 1
+		fi
+		ponid_lines
+		return 0
+		;;
+	esac
+	if ponid_ok; then
+		out=$(ponid_lines)
+		if [ -n "$out" ]; then
+			printf '%s\n' "$out"
+			return 0
+		fi
+		log "patched ponid printed nothing; reading the store"
+	fi
+	shell_lines
+}
+
+# Keep the identity keys, in KEYS order, and only the values that pass: a
+# value, shorter than 128 bytes, and for vendor_id exactly four printable ASCII.
+filter() {
+	lines=$(cat)
+	for k in $KEYS; do
+		v=$(printf '%s\n' "$lines" | awk -v k="$k" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }')
+		if [ -z "$v" ]; then
+			log "$k: absent"
+			continue
+		fi
+		if ! short "$v"; then
+			log "$k: too long (128 bytes or more); omitted"
+			continue
+		fi
+		if [ "$k" = vendor_id ] && ! printf '%s' "$v" | grep -q '^[[:print:]]\{4\}$'; then
+			log "vendor_id: ONU_VENDOR_ID is not exactly 4 printable ASCII; no vendor_id is given"
+			continue
+		fi
+		printf '%s=%s\n' "$k" "$v"
+	done
+}
+
+main() {
+	if [ -e "$SKIP" ]; then
+		log "skipped: $SKIP is present"
+		exit 0
+	fi
+	case $SOURCE in
+	auto|ponid|shell) ;;
+	*)
+		log "DSA_SERIAL_SOURCE must be auto, ponid or shell"
+		exit 1
+		;;
+	esac
+
+	raw=$(identity_lines) || exit 1
+	lines=$(printf '%s\n' "$raw" | filter)
+	if [ -z "$lines" ]; then
+		log "no identity in the store; nothing written to $OUT"
+		exit 0
+	fi
+
+	# The full identity, PLOAM included, is what `onu-apply identity` gives
+	# the PON driver (serial and PLOAM password) before the PON comes up.
+	# The omcid copy below is the same identity without PLOAM.
+	onu_dir=$(dirname "$ONU_OUT")
+	mkdir -p "$onu_dir" || { log "cannot create $onu_dir"; exit 1; }
+	onu_tmp=$ONU_OUT.new
+	if ! (umask 077; printf '%s\n' "$raw" >"$onu_tmp"); then
+		log "cannot write $onu_tmp"
+		rm -f "$onu_tmp"
+		exit 1
+	fi
+	chmod 0600 "$onu_tmp" 2>/dev/null
+	if ! mv -f "$onu_tmp" "$ONU_OUT"; then
+		log "cannot move $onu_tmp to $ONU_OUT"
+		rm -f "$onu_tmp"
+		exit 1
+	fi
+	log "wrote $ONU_OUT"
+
+	dir=$(dirname "$OUT")
+	mkdir -p "$dir" || { log "cannot create $dir"; exit 1; }
+	tmp=$OUT.new
+	if ! (umask 027; printf '%s\n' "$lines" >"$tmp"); then
+		log "cannot write $tmp"
+		rm -f "$tmp"
+		exit 1
+	fi
+	chmod 0640 "$tmp" 2>/dev/null
+	chgrp omcid "$tmp" 2>/dev/null || log "group omcid not set on $OUT"
+	if ! mv -f "$tmp" "$OUT"; then
+		log "cannot move $tmp to $OUT"
+		rm -f "$tmp"
+		exit 1
+	fi
+	names=$(printf '%s\n' "$lines" | awk -F= '{ printf "%s ", $1 }')
+	log "wrote $OUT: ${names% }"
+	exit 0
+}
+
+main

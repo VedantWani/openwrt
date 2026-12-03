@@ -1,0 +1,285 @@
+Subject: add the ODI DFP-34X-2C2 device tree and select it first
+
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 (OpenWrt generic).
+Stock 2C2 partitions, PON off for the first image, bank 1 k1 read-only,
+r1 writable with linux,rootfs (rootfs_data split). The 2C3 DTB stays built for reference; the 2C2 blob is first,
+so __dtb_start selects it.
+---
+diff --git a/arch/mips/boot/dts/realtek/Makefile b/arch/mips/boot/dts/realtek/Makefile
+index 2da1fcd22..9ac173f5a 100644
+--- a/arch/mips/boot/dts/realtek/Makefile
++++ b/arch/mips/boot/dts/realtek/Makefile
+@@ -6,4 +6,5 @@
+ #
+ dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cisco_sg220-26.dtb
+ dtb-$(CONFIG_MACH_REALTEK_RTL)	+= cameo-rtl9302c-2x-rtl8224-2xge.dtb
++dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c2.dtb
+ dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c3.dtb
+diff --git a/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts b/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts
+new file mode 100644
+index 000000000..aeaa67706
+--- /dev/null
++++ b/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ODI DFP-34X-2C2 with the stock flash split.
++ *
++ * The 2C2 and 2C3 are the same board (open-dfp README: one image for both,
++ * UPC vs APC connector). This is the open-dfp dfp-34x-2c3.dts reference with
++ * the stock 2C2 partition sizes/offsets and the loader's read-only policy;
++ * rtl9602c.dtsi is included unchanged. The earlier draft's read-only
++ * config/env, sysctl delete and port@2 disable are removed: they were
++ * untested deviations, and the DSA image needs a writable /var/config and nv.
++ *
++ * Build/syntax checked; the slot-1 trial is the first hardware run. Values
++ * not measured on this board remain marked TODO measure.
++ */
++
++/dts-v1/;
++
++#include "rtl9602c.dtsi"
++
++/ {
++	model = "ODI DFP-34X-2C2";
++	compatible = "odi,dfp-34x-2c2", "realtek,rtl9602c";
++
++	/* The platform code adds the same range to memblock itself. */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00000000 0x02000000>;
++	};
++
++	/*
++	 * The PON MAC's packet-buffer areas and the kernel's panic record.
++	 * Carried over from the 2C3 DTS. Not verified on the 2C2: the record
++	 * may overlap the odi-oss ramlog pages.
++	 * TODO measure: ramoops/PBO addresses against odi-oss ramlog and
++	 * DRAM use on the 2C2 (board-2c2.md section 2, risk "ramoops").
++	 */
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ramoops@16ef000 {
++			compatible = "ramoops";
++			reg = <0x016ef000 0x10000>;
++			console-size = <0x8000>;
++			record-size = <0x4000>;
++			ecc-size = <16>;
++			no-map;
++		};
++
++		pbo_ds: pbo@16ff000 {
++			reg = <0x016ff000 0x101000>;
++			no-map;
++		};
++
++		pbo_us: pbo@1eff000 {
++			reg = <0x01eff000 0x101000>;
++			no-map;
++		};
++	};
++
++	chosen {
++		/*
++		 * Carried over from 2C3, not verified on 2C2. No driver binds
++		 * uart0 in this kernel.
++		 * TODO measure: UART pads, TX/RX order and voltage on this unit
++		 * (no serial console is documented for the 2C2).
++		 */
++		stdout-path = &uart0;
++
++		/*
++		 * panic=10 reboots 10 s after a panic. The loader's command line
++		 * is appended (MIPS_CMDLINE_DTB_EXTEND).
++		 * TODO measure: whether the loader's console= and root= arguments
++		 * on the 2C2 match what the bank split expects.
++		 */
++		bootargs = "panic=10";
++	};
++};
++
++/*
++ * The 8 MiB SPI NOR flash, through the SoC's SPI controller.
++ *
++ * Stock 2C2 split, from DIAG cmdline.txt and M114_REVERSE_ENGINEERING.md:
++ *   boot 0x000000/0x040000   env 0x040000/0x002000   env2 0x042000/0x002000
++ *   config 0x044000/0x03c000
++ *   k0 0x080000/0x14c000 (1328 KiB)   r0 0x1cc000/0x274000 (2512 KiB)
++ *   k1 0x440000/0x14c000 (1328 KiB)   r1 0x58c000/0x274000 (2512 KiB)
++ * Partition order and names are the boot contract (mtd0..mtd7 map to
++ * block devices 31:0..31:7). Every start and end is on a 4 KiB sector.
++ *
++ * The 2C2 and 2C3 are the same board (open-dfp README): a UPC vs APC optical
++ * connector is the only difference. The open-dfp 2C3 DTS is therefore the
++ * tested hardware reference; this file differs from it in the stock 2C2
++ * partition sizes/offsets only, not in sysctl, the PON port or the read-only
++ * policy.
++ *
++ * Read-only flags: boot and k1 are read-only. env, env2, config, k0, r0 and
++ * r1 are writable. The DSA image needs a writable config for `/var/config`
++ * (identity, trial state) and writable env for `nv`; an earlier draft made
++ * config/env read-only and that is wrong for this image.
++ *
++ * r1 carries `linux,rootfs`, so OpenWrt's generic MTD_SPLIT_SQUASHFS_ROOT
++ * splitter creates rootfs_data at the tail of r1 (0x7f4000, 48 KiB) after the
++ * squashfs image. That needs r1 writable: a read-only parent makes the
++ * overlay read-only too. The loader's b1 map (`mtdparts1`) marked r1
++ * read-only; this image deliberately does not.
++ */
++&spi {
++	status = "okay";
++
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			/* The boot loader, run from the reset vector */
++			partition@0 {
++				label = "boot";
++				reg = <0x000000 0x040000>;
++				read-only;
++			};
++
++			/* The boot loader's environment and its copy */
++			partition@40000 {
++				label = "env";
++				reg = <0x040000 0x002000>;
++			};
++
++			partition@42000 {
++				label = "env2";
++				reg = <0x042000 0x002000>;
++			};
++
++			/* Identity and settings shared by every slot */
++			partition@44000 {
++				label = "config";
++				reg = <0x044000 0x03c000>;
++			};
++
++			/* Bank 0: the trial slot, writable for a test image */
++			partition@80000 {
++				label = "k0";
++				reg = <0x080000 0x14c000>;
++			};
++
++			partition@1cc000 {
++				label = "r0";
++				reg = <0x1cc000 0x274000>;
++			};
++
++			/* Bank 1: the committed fallback (live sw_commit=1) */
++			partition@440000 {
++				label = "k1";
++				reg = <0x440000 0x14c000>;
++				read-only;
++			};
++
++			/*
++			 * Rootfs of bank 1. linux,rootfs lets the generic squashfs
++			 * splitter place rootfs_data in the tail (0x7f4000, 48 KiB).
++			 * Writable on purpose, see the header.
++			 */
++			partition@58c000 {
++				label = "r1";
++				reg = <0x58c000 0x274000>;
++				linux,rootfs;
++			};
++		};
++	};
++};
++
++/*
++ * The optics' laser driver: the SFF-8472 management interface, A0h at 0x50
++ * and A2h at 0x51. Its hard transmit-disable input is GPIO 13, high turning
++ * the light off (measured on the 2C3 family; board-2c2.md agrees with the
++ * odi-oss polarity). The GN25L95 chip ID is 0x6a at A2h page 2 byte 0xa0;
++ * that is a register value, not an I2C address.
++ * TODO measure: GPIO 13 pad state on this unit at reset and after the
++ * pinmux writes; compare the odi-oss pinmux word 0x48 (bits 0, 13, 19, 27)
++ * with the single bit 13 this DTS relies on.
++ */
++&switch_i2c {
++	laser: laser-driver@50 {
++		compatible = "semtech,gn25l95";
++		reg = <0x50>;
++		tx-disable-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++/*
++ * Switch, PON and CPU conduit. The PON port is off for the first image, so
++ * the GPON MAC does not start activation.
++ *
++ * Per the 2C3 comment, without realtek,sysctl the switch is meant to run
++ * with the PON MAC off. That is not verified, so the sysctl property is
++ * removed and port@2 is disabled.
++ * TODO measure/verify: whether the switch driver probes cleanly with
++ * realtek,sysctl removed and port@2 disabled. If it does not, the failure
++ * must be a probe error, not PON activity.
++ */
++&switch {
++	/* Packet-buffer areas. Kept reserved; the switch may need them. */
++	memory-region = <&pbo_us>, <&pbo_ds>;
++	memory-region-names = "pbo-us", "pbo-ds";
++
++	/* The GPON MAC drives the optics' laser driver. */
++	realtek,pon-optics = <&laser>;
++
++	/* Keep the 2C3 reference sysctl; PON off is a config choice
++	 * (CONFIG_PON_RTL9602C=n), not a DTS change. */
++};
++
++&switch {
++	ports {
++		/*
++		 * SerDes lane to the host. The phy-mode, speed and pause values are
++		 * inherited unchanged from 2C3 and are NOT verified on the 2C2.
++		 * The 2C2 runs fiber1g (1000BASE-X, SDS_CTRL 0x214 = 0x00260004 in
++		 * DIAG host-link.txt), not the 2500BASE-X set here.
++		 * TODO measure: host link mode with this host (ethtool), and
++		 * whether the 2C2 pause behaviour matches odi-oss (host-bound TX
++		 * pause off). Do not change these values without that measurement.
++		 */
++		port@0 {
++			reg = <0>;
++			label = "sfp";
++			phy-mode = "2500base-x";
++
++			fixed-link {
++				speed = <2500>;
++				full-duplex;
++				pause;
++			};
++		};
++
++		/*
++		 * PON port: keep the 2C3 reference node. The stage-1 image has no
++		 * PON MAC driver (CONFIG_PON_RTL9602C=n), so the port is present but
++		 * activation never starts; disabling it in the DTS was an untested
++		 * deviation that could fail the switch probe.
++		 */
++		port@2 {
++			status = "okay";
++		};
++
++		/* CPU port (port@3): inherited unchanged from rtl9602c.dtsi. */
++	};
++};
++
++/*
++ * Not described here, and not in the DTS, by design:
++ * - Host EEPROM / SFP slave wiring: depends on board revision (v06 or v08),
++ *   which is unknown. TODO measure: silkscreen revision and `ethtool -m`
++ *   on the host.
++ * - MOD_DEF0, TX_FAULT, RX_LOS and host TX_DISABLE pins: no 2C2 measurement.
++ * - LEDs: no DT node. TODO measure: whether any LED is populated.
++ */

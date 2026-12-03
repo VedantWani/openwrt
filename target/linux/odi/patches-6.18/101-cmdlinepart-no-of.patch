@@ -1,0 +1,32 @@
+--- a/drivers/mtd/parsers/cmdlinepart.c
++++ b/drivers/mtd/parsers/cmdlinepart.c
+@@ -49,6 +49,18 @@
+ #define SIZE_REMAINING ULLONG_MAX
+ #define OFFSET_CONTINUOUS ULLONG_MAX
+ 
++/* Local helper for the non-OF build: of_read_number is only defined when
++ * CONFIG_OF is set, but cmdlinepart uses it in the ofpart path. */
++static u64 cmdlinepart_read_number(const __be32 *cell, int size)
++{
++	u64 r = 0;
++
++	for (; size--; cell++)
++		r = (r << 32) | be32_to_cpu(*cell);
++
++	return r;
++}
++
+ struct cmdline_mtd_partition {
+ 	struct cmdline_mtd_partition *next;
+ 	char *mtd_id;
+@@ -353,8 +365,8 @@
+ 			continue;
+ 		}
+ 
+-		part.offset = of_read_number(reg, a_cells);
+-		part.size = of_read_number(reg + a_cells, s_cells);
++		part.offset = cmdlinepart_read_number(reg, a_cells);
++		part.size = cmdlinepart_read_number(reg + a_cells, s_cells);
+ 		part.of_node = of_node_get(pp);
+ 
+ 		partname = of_get_property(pp, "label", &len);

@@ -1,0 +1,439 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-trial -- trial boots, the short-boot counter and safe mode for the
+# open-dfp DSA stack. The odi-oss pieces it replaces are trial-guard.sh (an
+# odi_wdt "trial" client), the userland_ok write in odi-pon-boot, and
+# safe-mode.sh (the five-short-boot count). The DSA kernel has one
+# /dev/watchdog timer and no userland_ok, so the mechanism is:
+#
+#   dsa-trial arm SLOT   before a trial image boots: write the trial record
+#                        and set sw_tryactive=SLOT. U-Boot boots SLOT once and
+#                        clears sw_tryactive to 2 before it does.
+#   dsa-trial confirm    the trial is good: management address up on the
+#                        bridge, and PON in O5 when a PON is present. Refuses
+#                        otherwise, and refuses a trial whose slot is not the
+#                        running one. On success it removes the trial record
+#                        (dsa-wdt then stops the watchdog), writes the
+#                        confirmed-good marker, and clears the short-boot
+#                        counter once the boot has been up BOOT_OK_S seconds.
+#   dsa-trial revert     end the trial: remove the record and set
+#                        sw_tryactive=2. It does not reboot. The next reboot
+#                        boots sw_commit.
+#   dsa-trial status     read-only summary. Writes nothing.
+#
+# Init (/etc/init.d/dsa-trial, START=20) runs `dsa-trial boot`:
+#   - counts this boot in the short-boot counter;
+#   - enters safe mode when SAFE_BOOTS boots before it were not confirmed
+#     (the sixth boot is the safe one, as in safe-mode.sh);
+#   - if a trial is pending for this boot, starts dsa-wdt run;
+#   - starts `dsa-trial watch` in the background. It calls confirm until that
+#     passes or GOOD_WAIT_S elapses, then clears the counter.
+#
+# Nothing here writes a flash partition directly. The only environment write
+# is `nv setenv sw_tryactive`, the verb fwu.sh uses. Everything else lives in
+# CONFIG_DIR (/var/config, jffs2, survives reboot) or RUN_DIR (/var/run,
+# tmpfs, one boot). A missing tool is reported and the step is refused; it is
+# never guessed.
+#
+# Subcommands: arm, confirm, revert, status are for the operator. boot and
+# watch are for the init script.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+SELF=${SELF:-/usr/sbin/dsa-trial}
+NV=${NV:-/bin/nv}
+DSA_WDT=${DSA_WDT:-/usr/sbin/dsa-wdt}
+CONFIG_DIR=${CONFIG_DIR:-/var/config}
+RUN_DIR=${RUN_DIR:-/var/run}
+COUNTER=${COUNTER:-$CONFIG_DIR/dsa-boot-count}
+TRIAL=${TRIAL:-$CONFIG_DIR/dsa-trial}
+GOOD=${GOOD:-$CONFIG_DIR/dsa-good}
+SAFE_FLAG=${SAFE_FLAG:-$RUN_DIR/safe-mode}
+CMDLINE=${CMDLINE:-/proc/cmdline}
+MTD=${MTD:-/proc/mtd}
+UPTIME=${UPTIME:-/proc/uptime}
+KMSG=${KMSG:-/dev/kmsg}
+NET_DIR=${NET_DIR:-/sys/class/net}
+MGMT_IF=${MGMT_IF:-br0}
+MGMT_ADDR=${MGMT_ADDR:-192.168.200.4}
+ADDR_CMD=${ADDR_CMD:-"ip -4 -o addr show dev $MGMT_IF"}
+PON_DEV=${PON_DEV:-/dev/pon0omci0}
+PON_OFF_FLAG=${PON_OFF_FLAG:-$CONFIG_DIR/openwrt-pon.off}
+PON_STATE_CMD=${PON_STATE_CMD:-"ubus call omcid status"}
+WDT_SYS=${WDT_SYS:-/sys/class/watchdog/watchdog0}
+SAFE_BOOTS=${SAFE_BOOTS:-5}
+BOOT_OK_S=${BOOT_OK_S:-60}
+GOOD_WAIT_S=${GOOD_WAIT_S:-900}
+WATCH_STEP_S=${WATCH_STEP_S:-10}
+DEADLINE_S=${DEADLINE_S:-300}
+SLEEP=${SLEEP:-sleep}
+# Test only: do not start the background watch or dsa-wdt.
+NO_SPAWN=${NO_SPAWN:-}
+
+say() { echo "dsa-trial: $*"; }
+
+fail() {
+	say "$*" >&2
+	exit 1
+}
+
+# event NAME TEXT: one line to the kernel log (the ramlog) and to stdout.
+event() {
+	_ev_name=$1
+	shift
+	printf '<5>dsa-trial: event=%s %s\n' "$_ev_name" "$*" 2>/dev/null >> "$KMSG" || true
+	say "event=$_ev_name $*"
+}
+
+uptime_s() {
+	_u=$(cut -d. -f1 "$UPTIME" 2>/dev/null | sed -n '1p')
+	case $_u in
+	'' | *[!0-9]*) echo 0 ;;
+	*) echo "$_u" ;;
+	esac
+}
+
+# readnum FILE: the first line of FILE if it is a number, else 0.
+readnum() {
+	_n=$(sed -n '1p' "$1" 2>/dev/null)
+	case $_n in
+	'' | *[!0-9]*) echo 0 ;;
+	*) echo "$_n" ;;
+	esac
+}
+
+# write_file FILE CONTENT: one rename, so a power cut leaves the old or the
+# new file, never a part of one.
+write_file() {
+	printf '%s\n' "$2" > "$1.new.$$" 2>/dev/null && mv "$1.new.$$" "$1" 2>/dev/null && return 0
+	rm -f "$1.new.$$"
+	return 1
+}
+
+# The running slot, from the root=31:N that U-Boot puts on the command line.
+# N is the mtd partition index (r0 is 5, r1 is 7 on the stock 2C2 split), not
+# the slot number, so map it through the mtd name. The kernel uses the first
+# root= when the command line carries both the built-in and the loader's;
+# take the first token too, or a slot-1 boot is misread as the built-in r0/1.
+# Empty when absent or not an r0/r1 partition.
+running_slot() {
+	_n=$(tr ' ' '\n' < "$CMDLINE" 2>/dev/null |
+		sed -n 's/^root=31:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+	[ -n "$_n" ] || return 1
+	_name=$(awk -v m="mtd$_n:" '$1 == m { print $NF; exit }' "$MTD" 2>/dev/null | tr -d '"')
+	case "$_name" in
+		r0) echo 0 ;;
+		r1) echo 1 ;;
+		*) return 1 ;;
+	esac
+}
+
+run_bounded() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout 10 "$@"
+	else
+		"$@"
+	fi
+}
+
+have_nv() { [ -x "$NV" ]; }
+
+# nv_get KEY: the value of KEY in the primary env copy, or nothing. Fails when
+# nv is missing or does not answer.
+nv_get() {
+	have_nv || return 1
+	_out=$(run_bounded "$NV" getenv "$1" 2>/dev/null </dev/null) || return 1
+	printf '%s\n' "$_out" | sed -n "s/^$1=//p" | sed -n '1p'
+}
+
+# nv_set KEY VALUE: the one environment write this script makes.
+nv_set() {
+	have_nv || return 1
+	run_bounded "$NV" setenv "$1" "$2" >/dev/null 2>&1 </dev/null
+}
+
+# slot_of VALUE: VALUE if it is 0, 1 or 2, else nothing.
+slot_of() {
+	case $1 in
+	0 | 1 | 2) echo "$1" ;;
+	*) echo "" ;;
+	esac
+}
+
+config_ok() { [ -d "$CONFIG_DIR" ] && [ -w "$CONFIG_DIR" ]; }
+
+# trial_slot: the slot in the record's first field, "slot=N commit=M ...".
+trial_slot() {
+	sed -n 's/^slot=\([01]\)\( .*\)\{0,1\}$/\1/p' "$TRIAL" 2>/dev/null | sed -n '1p'
+}
+
+# Management path: the bridge is up and carries MGMT_ADDR. This is the
+# address and link check only. It does not prove a two-way path; the odi-oss
+# guard's ARP/TCP evidence is not ported.
+mgmt_up() {
+	[ "$(sed -n '1p' "$NET_DIR/$MGMT_IF/operstate" 2>/dev/null)" = up ] || return 1
+	$ADDR_CMD 2>/dev/null | grep -F -q "inet $MGMT_ADDR/"
+}
+
+# PON check: nothing to wait for when no PON device exists, the PON is
+# switched off, or this is a safe boot. Otherwise the state must read O5.
+# Anything that cannot be read is not O5.
+pon_ok() {
+	[ -e "$PON_DEV" ] || return 0
+	[ -e "$PON_OFF_FLAG" ] && return 0
+	[ -e "$SAFE_FLAG" ] && return 0
+	_st=$($PON_STATE_CMD 2>/dev/null) || return 1
+	printf '%s\n' "$_st" | grep -Eq '"state"[[:space:]]*:[[:space:]]*"O5"'
+}
+
+# enter_safe CAUSE SHORT BOOT: the safe-mode flag for this boot. The same keys
+# as safe-mode.sh, so the consumers that read /var/run/safe-mode (dsa-pon-boot,
+# dsa-vlan-mode) need no change. Clears the counter, as safe-mode.sh does.
+enter_safe() {
+	_cause=$1 _short=$2 _boot=$3
+	_flag=$(printf 'cause=%s\nboot=%s\nshort_before=%s\nlimit=%s\nlogin=stored\nexit=held\nuptime=%s' \
+		"$_cause" "$_boot" "$_short" "$SAFE_BOOTS" "$(uptime_s)")
+	if ! write_file "$SAFE_FLAG" "$_flag"; then
+		say "could not write $SAFE_FLAG; safe mode is NOT active" >&2
+		return 1
+	fi
+	rm -f "$COUNTER"
+	event safe_mode "cause=$_cause boot=$_boot short_before=$_short limit=$SAFE_BOOTS login=stored; PON off, identity and management kept"
+	return 0
+}
+
+# bg CMD...: run detached from the caller, so it outlives the init script.
+bg() {
+	[ -n "$NO_SPAWN" ] && return 0
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$@" </dev/null >/dev/null 2>&1 &
+	else
+		"$@" </dev/null >/dev/null 2>&1 &
+	fi
+}
+
+# confirm: the checks, then the release. Writes nothing unless every check
+# passes. Returns 0 when confirmed, 1 when refused.
+confirm() {
+	if ! mgmt_up; then
+		say "not confirmed: $MGMT_ADDR is not up on $MGMT_IF"
+		return 1
+	fi
+	if ! pon_ok; then
+		say "not confirmed: PON present and not in O5 (or its state is unreadable)"
+		return 1
+	fi
+	if [ -f "$TRIAL" ]; then
+		_ts=$(trial_slot)
+		_run=$(running_slot)
+		if [ -z "$_ts" ] || [ -z "$_run" ] || [ "$_ts" != "$_run" ]; then
+			say "not confirmed: trial slot '${_ts:-unreadable}', running slot '${_run:-unknown}'"
+			return 1
+		fi
+		rm -f "$TRIAL" || {
+			say "not confirmed: cannot remove $TRIAL" >&2
+			return 1
+		}
+		event trial_confirmed "slot=$_run"
+	fi
+	write_file "$GOOD" "slot=$(running_slot) boot=$(readnum "$COUNTER") confirmed_uptime=$(uptime_s)" ||
+		say "could not write $GOOD (the trial is released)" >&2
+	return 0
+}
+
+confirm_cmd() {
+	confirm || exit 1
+	if [ "$(uptime_s)" -ge "$BOOT_OK_S" ]; then
+		rm -f "$COUNTER"
+		event boot_good "uptime>=${BOOT_OK_S}s; short-boot counter cleared"
+	else
+		say "confirmed; the short-boot counter clears at ${BOOT_OK_S}s uptime"
+	fi
+}
+
+arm() {
+	[ $# -eq 1 ] || fail "usage: dsa-trial arm 0|1"
+	_slot=$1
+	case $_slot in
+	0 | 1) ;;
+	*) fail "slot must be 0 or 1" ;;
+	esac
+	have_nv || fail "nv is missing ($NV): cannot read sw_commit or set sw_tryactive. Nothing armed."
+	config_ok || fail "$CONFIG_DIR is not writable; no trial record can be kept. Nothing armed."
+	[ ! -f "$TRIAL" ] || fail "a trial is already armed (slot $(trial_slot)); revert it first"
+	_run=$(running_slot)
+	[ -n "$_run" ] || fail "running slot unknown (no root=31:N in $CMDLINE); refusing to arm"
+	[ "$_run" != "$_slot" ] || fail "slot $_slot is the running slot"
+	_commit=$(slot_of "$(nv_get sw_commit)")
+	case $_commit in
+	0 | 1) ;;
+	*) fail "sw_commit is unreadable or not a slot; refusing to arm" ;;
+	esac
+	[ "$_commit" = "$_run" ] ||
+		fail "running slot $_run is not the committed slot $_commit: this is already a trial; refusing to arm another"
+	write_file "$TRIAL" "slot=$_slot commit=$_commit armed_uptime=$(uptime_s)" ||
+		fail "cannot write $TRIAL. Nothing armed."
+	if ! nv_set sw_tryactive "$_slot" || [ "$(slot_of "$(nv_get sw_tryactive)")" != "$_slot" ]; then
+		rm -f "$TRIAL"
+		fail "nv setenv sw_tryactive $_slot failed or did not read back; no trial armed"
+	fi
+	event trial_armed "slot=$_slot commit=$_commit running=$_run"
+	say "armed: the next boot runs slot $_slot once. Reboot to try it. Confirm once management and PON are up; otherwise the watchdog resets the stick to slot $_commit after ${DEADLINE_S}s."
+}
+
+revert() {
+	_had=0
+	[ -f "$TRIAL" ] && _had=1
+	rm -f "$TRIAL" || fail "cannot remove $TRIAL"
+	_rc=0
+	if have_nv; then
+		_cur=$(slot_of "$(nv_get sw_tryactive)")
+		if [ "$_cur" != 2 ]; then
+			if ! nv_set sw_tryactive 2; then
+				say "could not clear sw_tryactive; check with: nv getenv sw_tryactive" >&2
+				_rc=1
+			fi
+		fi
+	else
+		say "nv is missing: sw_tryactive cannot be cleared here; the trial record is removed" >&2
+		_rc=1
+	fi
+	event trial_reverted "had_record=$_had"
+	_commit=$(slot_of "$(nv_get sw_commit)")
+	_run=$(running_slot)
+	if [ -n "$_commit" ] && [ -n "$_run" ] && [ "$_commit" != "$_run" ]; then
+		say "running slot $_run is not committed: reboot to return to slot $_commit"
+	fi
+	return $_rc
+}
+
+status() {
+	_run=$(running_slot)
+	echo "running=${_run:-unknown}"
+	if have_nv; then
+		echo "nv=present"
+		echo "sw_commit=$(slot_of "$(nv_get sw_commit)")"
+		echo "sw_tryactive=$(slot_of "$(nv_get sw_tryactive)")"
+		echo "sw_active=$(slot_of "$(nv_get sw_active)")"
+	else
+		echo "nv=missing"
+	fi
+	if [ -f "$TRIAL" ]; then
+		echo "trial=armed slot=$(trial_slot)"
+	else
+		echo "trial=none"
+	fi
+	if [ -f "$GOOD" ]; then
+		echo "confirmed=1 ($(sed -n '1p' "$GOOD"))"
+	else
+		echo "confirmed=0"
+	fi
+	echo "boot_count=$(readnum "$COUNTER")"
+	if [ -f "$SAFE_FLAG" ]; then echo "safe_mode=1"; else echo "safe_mode=0"; fi
+	if mgmt_up; then echo "mgmt=up"; else echo "mgmt=down"; fi
+	if [ -e "$PON_DEV" ]; then echo "pon_dev=present"; else echo "pon_dev=absent"; fi
+	_w=$(sed -n '1p' "$WDT_SYS/state" 2>/dev/null)
+	echo "watchdog_state=${_w:-unknown}"
+	return 0
+}
+
+start_wdt() {
+	if [ ! -f "$DSA_WDT" ]; then
+		event trial_unguarded "$DSA_WDT is missing: the pending trial has NO watchdog. Reboot to return to the committed slot."
+		return 0
+	fi
+	bg sh "$DSA_WDT" run
+}
+
+start_watch() { bg sh "$SELF" watch; }
+
+boot() {
+	if ! config_ok; then
+		event no_config "$CONFIG_DIR is not writable: safe mode for this boot, no record kept"
+		enter_safe config 0 0
+		return 0
+	fi
+	_n=$(( $(readnum "$COUNTER") + 1 ))
+	if ! write_file "$COUNTER" "$_n"; then
+		event no_config "could not write $COUNTER: safe mode for this boot"
+		enter_safe config 0 0
+		return 0
+	fi
+	_short=$((_n - 1))
+	_run=$(running_slot)
+	event boot_count "boot=$_n short_before=$_short limit=$SAFE_BOOTS running=${_run:-unknown} uptime=$(uptime_s)"
+	if [ "$_short" -ge "$SAFE_BOOTS" ]; then
+		enter_safe short_boots "$_short" "$_n"
+	fi
+	if [ -f "$TRIAL" ]; then
+		_ts=$(trial_slot)
+		if [ -z "$_ts" ]; then
+			rm -f "$TRIAL"
+			event trial_unreadable "the trial record could not be read; discarded, no trial guard this boot. Check $TRIAL and nv"
+		elif [ -n "$_run" ] && [ "$_ts" != "$_run" ]; then
+			rm -f "$TRIAL"
+			event trial_stale "record=$_ts running=$_run: the trial did not boot as armed; record removed"
+		else
+			event trial_pending "slot=$_ts running=${_run:-unknown}; dsa-wdt guards ${DEADLINE_S}s"
+			start_wdt
+		fi
+	fi
+	start_watch
+	return 0
+}
+
+# watch: poll confirm until it passes, then wait for BOOT_OK_S of uptime and
+# clear the counter. Bounded by GOOD_WAIT_S of waiting.
+watch() {
+	_waited=0
+	while ! confirm; do
+		if [ "$_waited" -ge "$GOOD_WAIT_S" ]; then
+			event boot_unconfirmed "not confirmed in ${GOOD_WAIT_S}s; the counter is kept"
+			return 0
+		fi
+		"$SLEEP" "$WATCH_STEP_S"
+		_waited=$((_waited + WATCH_STEP_S))
+	done
+	_t=0
+	while [ "$(uptime_s)" -lt "$BOOT_OK_S" ] && [ "$_t" -lt "$BOOT_OK_S" ]; do
+		"$SLEEP" 1
+		_t=$((_t + 1))
+	done
+	rm -f "$COUNTER"
+	event boot_good "uptime>=${BOOT_OK_S}s; short-boot counter cleared"
+	return 0
+}
+
+case ${1:-} in
+arm)
+	shift
+	arm "$@"
+	;;
+confirm)
+	[ $# -eq 1 ] || fail "usage: dsa-trial confirm"
+	confirm_cmd
+	;;
+revert)
+	[ $# -eq 1 ] || fail "usage: dsa-trial revert"
+	revert
+	exit $?
+	;;
+status)
+	[ $# -eq 1 ] || fail "usage: dsa-trial status"
+	status
+	;;
+boot)
+	boot
+	;;
+watch)
+	watch
+	;;
+*)
+	echo "usage: dsa-trial arm 0|1 | confirm | revert | status" >&2
+	exit 2
+	;;
+esac
+exit 0

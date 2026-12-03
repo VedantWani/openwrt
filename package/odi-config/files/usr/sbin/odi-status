@@ -1,0 +1,653 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-status summary
+#
+# Prints one JSON object for the LuCI status page: the GPON/OMCI state, the
+# transceiver (DDM), the SoC (CPU busy, memory), the switch (eth0.2 and br0
+# byte counters and rates), the host lane and the router link. Read-only.
+# Every source is optional: a missing file or tool gives null (or an empty
+# string), never invalid JSON, and the other members are still printed.
+#
+# Speed: the omcli and diag calls and a one-second pause run in the background,
+# each bounded by `timeout 5` with stdin closed (so an interactive prompt sees
+# EOF), then are collected. CPU busy and the interface rates are deltas between
+# two samples taken before and after that pause; the interval is sys.sample_s.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+# DSA image: the open-dfp backend replaces the odi-oss one. Dispatch
+# before any odi-oss /proc or omcli work, so the existing LuCI views
+# keep their paths (odi-status/odi-diag/odi-firmware) on both images.
+if [ -x /usr/sbin/dsa-status ]; then exec /usr/sbin/dsa-status "$@"; fi
+
+GPON_STATUS=${GPON_STATUS:-/proc/odi_gpon/status}
+OMCI_PROC=${OMCI_PROC:-/proc/odi_omci}
+OMCLI=${OMCLI:-/bin/omcli}
+DIAG=${DIAG:-diag}
+FLASH=${FLASH:-/etc/scripts/flash}
+EPON_PROC=${EPON_PROC:-/proc/odi_epon}
+HOST_STATE=${HOST_STATE:-/var/run/host-serdes}
+PARAM_DIR=${PARAM_DIR:-/sys/module/odi_switch/parameters}
+PROC_STAT=${PROC_STAT:-/proc/stat}
+PROC_MEMINFO=${PROC_MEMINFO:-/proc/meminfo}
+PROC_UPTIME=${PROC_UPTIME:-/proc/uptime}
+NET_DIR=${NET_DIR:-/sys/class/net}
+SWITCH_IFS=${SWITCH_IFS:-eth0.2 br0}
+FLOWS=${FLOWS:-/proc/odi_gpon/flows}
+
+# Scratch directory for the background captures and the two samples; set by summary().
+TMPD=
+trap '[ -n "$TMPD" ] && timeout 5 rm -rf "$TMPD"' EXIT
+
+usage() {
+	echo "usage: odi-status summary" >&2
+	exit 2
+}
+
+# jstr: stdin -> body of a JSON string. Tabs and CRs become spaces, backslash
+# and quote are escaped, and line breaks become \n.
+jstr() {
+	timeout 5 tr '\t\r' '  ' | timeout 5 sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		timeout 5 awk 'NR>1{printf "%s", "\\n"} {printf "%s", $0}'
+}
+
+# qs TEXT: TEXT as a quoted JSON string
+qs() {
+	printf '"%s"' "$(printf '%s' "$1" | jstr)"
+}
+
+# jnum: stdin -> the first line that is a plain decimal number, or null
+jnum() {
+	timeout 5 awk '/^-?[0-9]+(\.[0-9]+)?$/ { print; ok = 1; exit } END { if (!ok) print "null" }'
+}
+
+# mode_json VALUE: VALUE as a JSON string when it is a host SerDes mode, else null
+mode_json() {
+	case $1 in
+	fiber1g|2500basex|hisgmii) printf '"%s"' "$1" ;;
+	*) printf 'null' ;;
+	esac
+}
+
+# bgrun NAME CMD...: run CMD bounded by 5 s, stdin closed, output to $TMPD/NAME,
+# in the background. Nothing is written when TMPD is unset.
+bgrun() {
+	name=$1
+	shift
+	[ -n "$TMPD" ] || return 0
+	( timeout 5 "$@" </dev/null >"$TMPD/$name" 2>/dev/null ) &
+}
+
+# capture NAME: the output collected for NAME, or nothing
+capture() {
+	[ -n "$TMPD" ] || return 0
+	timeout 5 cat "$TMPD/$1" 2>/dev/null </dev/null
+}
+
+# clean: stdin -> at most 200 lines, control characters (such as prompt escape
+# sequences) removed
+clean() {
+	timeout 5 tr -cd '\11\12\15\40-\176' | timeout 5 head -n 200
+}
+
+# gfield KEY: the rest of the first line of GPON_STATUS whose first word is
+# KEY, without that word
+gfield() {
+	timeout 5 awk -v k="$1" '$1 == k { sub(/^[^ ]+ ?/, ""); print; exit }' "$GPON_STATUS" 2>/dev/null </dev/null
+}
+
+# galarms: every alarm_now line as "name value", comma separated
+galarms() {
+	timeout 5 awk '$1 == "alarm_now" { v = v (v == "" ? "" : ", ") $2 " " $3 } END { print v }' \
+		"$GPON_STATUS" 2>/dev/null </dev/null
+}
+
+# ofield KEY: the value of KEY in /proc/odi_omci ("key value" lines)
+ofield() {
+	timeout 5 awk -v k="$1" '$1 == k { print $2; exit }' "$OMCI_PROC" 2>/dev/null </dev/null
+}
+
+# oregistered: the "registered: ..." line of /proc/odi_omci, without its label
+oregistered() {
+	timeout 5 awk '/^registered:/ { sub(/^registered: */, ""); print; exit }' "$OMCI_PROC" 2>/dev/null </dev/null
+}
+
+# pnum KEY PROV: the number KEY=N in the `omcli provision` text PROV, or null
+# when KEY is absent or PROV is empty (so the page can draw a dash)
+pnum() {
+	printf '%s\n' "$2" | timeout 5 awk -v k="$1" '
+		{
+			for (i = 1; i <= NF; i++) {
+				n = index($i, "=")
+				if (n && substr($i, 1, n - 1) == k) {
+					v = substr($i, n + 1)
+					print (v ~ /^[0-9]+$/ ? v : "null")
+					found = 1
+					exit
+				}
+			}
+		}
+		END { if (!found) print "null" }'
+}
+
+# optfield LABEL: the value after "LABEL:" on the first line of the
+# transceiver capture that starts with that label. Any other line is ignored,
+# which is how prompts and banners from diag are kept out of the result.
+optfield() {
+	capture optics | timeout 5 awk -v lab="$1" '
+		{ sub(/^[ \t]+/, "") }
+		index($0, lab ":") == 1 {
+			sub(/^[^:]*:[ \t]*/, "")
+			sub(/[ \t\r]+$/, "")
+			print
+			exit
+		}'
+}
+
+# optnum LABEL KIND: the number on the transceiver line LABEL, as a plain
+# decimal. KIND "dbm" is a power: mW and uW are converted to dBm, and a unit
+# that is neither dBm nor mW/uW gives null. KIND "ma" is a current: uA is
+# converted to mA. KIND "plain" takes the number as written. null when the
+# line is absent or has no number.
+optnum() {
+	out=$(optfield "$1" | timeout 5 awk -v kind="$2" '
+		{
+			if (!match($0, /-?[0-9]+(\.[0-9]+)?/)) { print "null"; exit }
+			x = substr($0, RSTART, RLENGTH) + 0
+			u = tolower(substr($0, RSTART + RLENGTH))
+			if (kind == "dbm") {
+				if (u ~ /mw|uw/) {
+					if (u ~ /uw/) x = x / 1000
+					if (x <= 0) { print "null"; exit }
+					x = 10 * log(x) / log(10)
+				} else if (u ~ /[a-z]/ && u !~ /dbm/) { print "null"; exit }
+			} else if (kind == "ma") {
+				if (u ~ /ua/) x = x / 1000
+				else if (u ~ /[a-z]/ && u !~ /ma/) { print "null"; exit }
+			}
+			printf "%.2f\n", x
+			exit
+		}')
+	echo "${out:-null}"
+}
+
+# sample: CPU, memory, uptime and the switch-interface byte counters, one line
+# each on stdout: "TAG cpu TOTAL IDLE", "TAG mem NAME KIB", "TAG up SECONDS",
+# "TAG net IF RX_BYTES TX_BYTES"
+sample() {
+	timeout 5 awk -v t="$1" '
+		$1 == "cpu" {
+			tot = 0
+			for (i = 2; i <= NF && i <= 9; i++) tot += $i
+			print t, "cpu", tot, $5 + $6
+			exit
+		}' "$PROC_STAT" 2>/dev/null </dev/null
+	timeout 5 awk -v t="$1" '
+		/^Mem(Total|Free|Available):/ {
+			k = $1
+			sub(/:$/, "", k)
+			print t, "mem", k, $2
+		}' "$PROC_MEMINFO" 2>/dev/null </dev/null
+	timeout 5 awk -v t="$1" '{ print t, "up", $1; exit }' "$PROC_UPTIME" 2>/dev/null </dev/null
+	for n in $SWITCH_IFS; do
+		rx=$(timeout 5 head -n 1 "$NET_DIR/$n/statistics/rx_bytes" 2>/dev/null </dev/null)
+		tx=$(timeout 5 head -n 1 "$NET_DIR/$n/statistics/tx_bytes" 2>/dev/null </dev/null)
+		[ -n "$rx" ] && [ -n "$tx" ] && echo "$1 net $n $rx $tx"
+	done
+	# The service path is hardware-switched: port 2 is the PON and port 0 the
+	# host SFP port. These counters see every forwarded frame, including the
+	# ones the CPU never handles. `diag` answers in under a millisecond here.
+	if command -v "$DIAG" >/dev/null 2>&1; then
+		timeout 5 "$DIAG" mib dump counter port 0,2 2>/dev/null </dev/null |
+		timeout 5 awk -v t="$1" '
+			/^Port: / { p = $2 }
+			p != "" && index(" ifInOctets ifOutOctets ifInUcastPkts ifOutUcastPkts ifInMulticastPkts ifOutMulticastPkts ifInBroadcastPkts ifOutBroadcastPkts ifInDiscards ifOutDiscards ", " " $1 " ") {
+				print t, "port", p, $1, $3
+			}'
+	fi
+	if [ -r "$FLOWS" ]; then
+		timeout 5 awk -v t="$1" '
+			$1 == "ds" || $1 == "us" {
+				gem = frames = bytes = eframes = ""
+				for (i = 2; i < NF; i++) {
+					if ($i == "gem") gem = $(i + 1)
+					else if ($i == "gem_frames") frames = $(i + 1)
+					else if ($i == "bytes") bytes = $(i + 1)
+					else if ($i == "eth_frames") eframes = $(i + 1)
+				}
+				if (gem != "" && bytes != "")
+					print t, "flow", $1, gem, frames, bytes, (eframes == "" ? frames : eframes)
+			}' "$FLOWS" 2>/dev/null </dev/null
+	fi
+	return 0
+}
+
+# sysjson: the "sys" and "net" members, from the samples in $TMPD/s1 and
+# $TMPD/s2. A missing sample reads as /dev/null, so every value is then null.
+# Rates are bits per second and are null unless both samples are present and
+# the counter has not gone backwards.
+sysjson() {
+	s1=/dev/null
+	s2=/dev/null
+	if [ -n "$TMPD" ]; then
+		s1=$TMPD/s1
+		s2=$TMPD/s2
+	fi
+	cat "$s1" "$s2" 2>/dev/null </dev/null | timeout 5 awk -v ifs="$SWITCH_IFS" '
+		function num(x) { return (x ~ /^[0-9]+$/) ? x : "null" }
+		$2 == "cpu" { ct[$1] = $3; ci[$1] = $4 }
+		$2 == "up"  { up[$1] = $3 }
+		$2 == "mem" { mem[$3] = $4 }
+		$2 == "net" { rx[$1, $3] = $4; tx[$1, $3] = $5 }
+		END {
+			dt = (("1" in up) && ("2" in up)) ? up["2"] - up["1"] : 0
+			busy = "null"
+			if (("1" in ct) && ("2" in ct) && ct["2"] - ct["1"] > 0) {
+				dT = ct["2"] - ct["1"]
+				dI = ci["2"] - ci["1"]
+				busy = sprintf("%.1f", 100 * (dT - dI) / dT)
+			}
+			printf "\"sys\":{\"cpu_busy_pct\":%s,\"mem_total_kib\":%s,\"mem_free_kib\":%s,\"mem_avail_kib\":%s,\"sample_s\":%s},",
+				busy, num(mem["MemTotal"]), num(mem["MemFree"]), num(mem["MemAvailable"]),
+				(dt > 0 ? sprintf("%.2f", dt) : "null")
+			printf "\"net\":{"
+			n = split(ifs, names, " ")
+			for (i = 1; i <= n; i++) {
+				nm = names[i]
+				brx = "null"
+				btx = "null"
+				if (dt > 0 && (("1", nm) in rx) && (("2", nm) in rx) && rx["2", nm] >= rx["1", nm])
+					brx = sprintf("%d", (rx["2", nm] - rx["1", nm]) * 8 / dt)
+				if (dt > 0 && (("1", nm) in tx) && (("2", nm) in tx) && tx["2", nm] >= tx["1", nm])
+					btx = sprintf("%d", (tx["2", nm] - tx["1", nm]) * 8 / dt)
+				printf "%s\"%s\":{\"rx_bytes\":%s,\"tx_bytes\":%s,\"rx_bps\":%s,\"tx_bps\":%s}",
+					(i > 1 ? "," : ""), nm, num(rx["2", nm]), num(tx["2", nm]), brx, btx
+			}
+			printf "}"
+		}'
+}
+
+# trafficjson: the "traffic" member. The two samples in $TMPD/s1 and $TMPD/s2
+# carry the switch port counters (port 0 host, port 2 PON) and the per-GEM
+# flow counters; $TMPD/svc carries `omcli services`, which maps a GEM to its
+# service VLAN. Rates are bits per second and percentages of the shared PON
+# line rate; everything is null when the samples or the counters are absent.
+trafficjson() {
+	s1=/dev/null
+	s2=/dev/null
+	svc=/dev/null
+	if [ -n "$TMPD" ]; then
+		s1=$TMPD/s1
+		s2=$TMPD/s2
+		capture svc >"$TMPD/svc.txt"
+		svc=$TMPD/svc.txt
+	fi
+	cat "$svc" "$s1" "$s2" 2>/dev/null </dev/null | timeout 5 awk \
+		-v down="$PON_DOWN" -v up="$PON_UP" '
+		function num(x) { return (x ~ /^[0-9]+$/) ? x + 0 : "null" }
+		function pv(s, p, f) { k = s SUBSEP p SUBSEP f; return (k in port) ? port[k] : "" }
+		function rate(a, b) {
+			if (dt <= 0 || a !~ /^[0-9]+$/ || b !~ /^[0-9]+$/ || b < a) return "null"
+			return sprintf("%d", (b - a) * 8 / dt)
+		}
+		function pct(b, mbps) {
+			if (b == "null" || mbps == "null" || mbps == "") return "null"
+			return sprintf("%.2f", b * 100 / (mbps * 1000000))
+		}
+		$1 == "service" {
+			delete p
+			for (i = 2; i <= NF; i++) {
+				n = index($i, "=")
+				if (n) p[substr($i, 1, n - 1)] = substr($i, n + 1)
+			}
+			if ("id" in p) {
+				sid = p["id"]
+				svc_vlan[sid] = ("pon_inner" in p && p["pon_inner"] ~ /^[0-9]+$/) ? p["pon_inner"] : "null"
+				svc_us[sid] = ("us_gem" in p && p["us_gem"] ~ /^[0-9]+$/) ? p["us_gem"] : "null"
+				svc_ds[sid] = ("ds_gem" in p && p["ds_gem"] ~ /^[0-9]+$/) ? p["ds_gem"] : "null"
+				svc_state[sid] = ("state" in p) ? p["state"] : "null"
+				svc_ids[n_svc++] = sid
+				if (svc_us[sid] != "null") gem_vlan[svc_us[sid]] = svc_vlan[sid]
+				if (svc_ds[sid] != "null") gem_vlan[svc_ds[sid]] = svc_vlan[sid]
+			}
+			next
+		}
+		$2 == "up" { uptime[$1] = $3 }
+		$2 == "port" { port[$1, $3, $4] = $5 }
+		$2 == "flow" { flow[$1, $3, $4] = $5 ":" $6 ":" $7 }
+		END {
+			dt = (("1" in uptime) && ("2" in uptime)) ? uptime["2"] - uptime["1"] : 0
+
+			p2i1 = pv(1, 2, "ifInOctets");  p2i2 = pv(2, 2, "ifInOctets")
+			p2o1 = pv(1, 2, "ifOutOctets"); p2o2 = pv(2, 2, "ifOutOctets")
+			p0i1 = pv(1, 0, "ifInOctets");  p0i2 = pv(2, 0, "ifInOctets")
+			p0o1 = pv(1, 0, "ifOutOctets"); p0o2 = pv(2, 0, "ifOutOctets")
+			rin = rate(p2i1, p2i2)
+			rout = rate(p2o1, p2o2)
+
+			printf "\"traffic\":{"
+			printf "\"sample_s\":%s,", (dt > 0 ? sprintf("%.2f", dt) : "null")
+			printf "\"pon\":{\"in_octets\":%s,\"out_octets\":%s,\"in_bps\":%s,\"out_bps\":%s,\"in_pct\":%s,\"out_pct\":%s},",
+				num(p2i2), num(p2o2), rin, rout, pct(rin, down), pct(rout, up)
+			printf "\"uni\":{\"in_octets\":%s,\"out_octets\":%s,\"in_bps\":%s,\"out_bps\":%s},",
+				num(p0i2), num(p0o2), rate(p0i1, p0i2), rate(p0o1, p0o2)
+
+			printf "\"flows\":["
+			nf = 0
+			for (k in flow) {
+				split(k, parts, SUBSEP)
+				if (parts[1] != "2") continue
+				dk = parts[2] SUBSEP parts[3]
+				if (dk in seen) continue
+				seen[dk] = 1
+				dir = parts[2]; gem = parts[3]
+				f1 = ((1 SUBSEP dir SUBSEP gem) in flow) ? flow[1, dir, gem] : ""
+				f2 = flow[2, dir, gem]
+				split(f1, a, ":"); split(f2, b, ":")
+				printf "%s{\"dir\":\"%s\",\"gem\":%s,\"vlan\":%s,\"frames\":%s,\"bytes\":%s,\"bps\":%s,\"pps\":%s}",
+					(nf++ ? "," : ""), dir, gem,
+					((gem in gem_vlan) ? gem_vlan[gem] : "null"),
+					num(b[1]), num(b[2]),
+					rate(a[2], b[2]),
+					(dt > 0 && a[1] ~ /^[0-9]+$/ && b[1] ~ /^[0-9]+$/ && b[1] >= a[1]) ? sprintf("%.2f", (b[1] - a[1]) / dt) : "null"
+			}
+			printf "],"
+
+			printf "\"services\":["
+			for (i = 0; i < n_svc; i++) {
+				sid = svc_ids[i]
+				printf "%s{\"id\":%s,\"vlan\":%s,\"us_gem\":%s,\"ds_gem\":%s,\"state\":%s}",
+					(i ? "," : ""), sid, svc_vlan[sid], svc_us[sid], svc_ds[sid], "\"" svc_state[sid] "\""
+			}
+			printf "]"
+			printf "}"
+		}'
+}
+
+# ponconf: the configured PON_MODE digit from flash ("1", "2", "3"), or nothing
+# when flash is absent or the read fails. runsdk.sh reads the same key: 1 is
+# GPON, 2 is EPON and 3 is the fiber/Ethernet mode.
+ponconf() {
+	[ -x "$FLASH" ] || return 0
+	timeout 5 "$FLASH" get PON_MODE 2>/dev/null </dev/null |
+		timeout 5 sed -n 's/^PON_MODE=\([0-9][0-9]*\)$/\1/p' | timeout 5 head -n 1
+}
+
+# ponmode: sets PON_MODE_NAME (GPON, EPON, Ethernet or unknown), PON_MODE_SRC,
+# PON_DOWN and PON_UP (Mb/s, or null). Call it directly, not in $(...), so the
+# variables survive. The configured digit is compared with the active driver:
+# /proc/odi_gpon/status for GPON and $EPON_PROC for EPON. When the driver is
+# loaded it wins, and a disagreement is named in PON_MODE_SRC.
+ponmode() {
+	cfg=$(ponconf)
+	case $cfg in
+	1) cfg_name=GPON ;;
+	2) cfg_name=EPON ;;
+	3) cfg_name=Ethernet ;;
+	*) cfg_name= ;;
+	esac
+
+	act=
+	if [ -r "$GPON_STATUS" ]; then
+		act=GPON
+	elif [ -e "$EPON_PROC" ]; then
+		act=EPON
+	fi
+
+	if [ -n "$act" ]; then
+		if [ -z "$cfg_name" ]; then
+			PON_MODE_SRC=$([ "$act" = GPON ] && echo odi_gpon || echo odi_epon)
+		elif [ "$cfg_name" = "$act" ]; then
+			PON_MODE_SRC=configured+active
+		else
+			PON_MODE_SRC="$([ "$act" = GPON ] && echo odi_gpon || echo odi_epon) (PON_MODE=$cfg disagrees)"
+		fi
+		PON_MODE_NAME=$act
+	elif [ -n "$cfg_name" ]; then
+		PON_MODE_NAME=$cfg_name
+		PON_MODE_SRC="PON_MODE=$cfg"
+	else
+		PON_MODE_NAME=unknown
+		PON_MODE_SRC=none
+	fi
+
+	case $PON_MODE_NAME in
+	GPON) PON_DOWN=2488 PON_UP=1244 ;;
+	EPON) PON_DOWN=1250 PON_UP=1250 ;;
+	*) PON_DOWN=null PON_UP=null ;;
+	esac
+}
+
+# pontol REST: the OLT launch power in dBm from a "tol N" field in REST (the
+# rest of the pon_id line), where dBm = N/10 - 30. null when the line is
+# "none", the field is absent, the value is not a plain integer, or the OLT
+# reports the placeholder zero/zero-id (no launch power known). The live
+# Airtel OLT sends "tol 0 id 00000000000000"; treating that as -30.0 dBm made
+# the cable card invent a zero-length cable.
+pontol() {
+	case $1 in
+	*'id 00000000000000'*) printf 'null\n'; return 0 ;;
+	esac
+	printf '%s\n' "$1" | timeout 5 awk '
+		match($0, /(^|[ \t])tol[ \t=:]+-?[0-9]+/) {
+			s = substr($0, RSTART, RLENGTH)
+			sub(/^.*tol[ \t=:]+/, "", s)
+			if (s + 0 <= 0 || s + 0 >= 65535) { print "null"; found = 1; exit }
+			printf "%.1f\n", s / 10 - 30
+			found = 1
+			exit
+		}
+		END { if (!found) print "null" }'
+}
+
+summary() {
+	TMPD=$(timeout 5 mktemp -d /tmp/odi-status.XXXXXX 2>/dev/null) || TMPD=
+	if [ -n "$TMPD" ]; then
+		sample 1 >"$TMPD/s1"
+	fi
+
+	bgrun state "$OMCLI" state
+	bgrun vlan "$OMCLI" vlan
+	bgrun conn "$OMCLI" conn
+	bgrun provision "$OMCLI" provision
+	bgrun ident "$OMCLI" ident
+	bgrun svc "$OMCLI" services
+	bgrun optics "$DIAG" pon get transceiver all
+	bgrun alarm_status "$DIAG" gpon get alarm-status
+	bgrun onu_state "$DIAG" gpon get onu-state
+	bgrun pause sleep 1
+	wait
+
+	if [ -n "$TMPD" ]; then
+		sample 2 >"$TMPD/s2"
+	fi
+
+	state_out=$(capture state)
+	vlan_out=$(capture vlan)
+	conn_out=$(capture conn)
+	prov=$(capture provision)
+	ident_out=$(capture ident)
+
+	gstate=$(gfield state)
+	o_state=$(printf '%s\n' "$gstate" | timeout 5 sed -n 's/.*(O\([0-9][0-9]*\)).*/\1/p' | jnum)
+	in_state=$(printf '%s\n' "$(gfield in_state_s)" | timeout 5 sed -n 's/^\(-\{0,1\}[0-9][0-9.]*\).*/\1/p' | jnum)
+
+	ponmode
+	pon_rest=$(gfield pon_id)
+	pon_tol=$(pontol "$pon_rest")
+	if [ -n "$pon_rest" ]; then pon_id_json=$(qs "$pon_rest"); else pon_id_json=null; fi
+
+	tx_dbm=$(optnum 'Tx Power' dbm)
+	rx_dbm=$(optnum 'Rx Power' dbm)
+	temp_c=$(optnum Temperature plain)
+	volt_v=$(optnum Voltage plain)
+	bias_ma=$(optnum 'Bias Current' ma)
+
+	if [ -r "$GPON_STATUS" ]; then present=true; else present=false; fi
+
+	lane_setting=$(timeout 5 sed -n 's/^setting=//p' "$HOST_STATE" 2>/dev/null </dev/null | timeout 5 head -n 1)
+	if [ -z "$lane_setting" ] && [ -x "$FLASH" ]; then
+		lane_setting=$(timeout 5 "$FLASH" get HOST_SERDES 2>/dev/null </dev/null | timeout 5 sed -n 's/^HOST_SERDES=//p' | timeout 5 head -n 1)
+		[ -n "$lane_setting" ] || lane_setting=fiber1g
+	fi
+	lane_running=$(timeout 5 sed -n 's/^running=//p' "$HOST_STATE" 2>/dev/null </dev/null | timeout 5 head -n 1)
+	link=$(timeout 5 head -n 1 "$PARAM_DIR/host_link" 2>/dev/null </dev/null | jnum)
+
+	printf '{'
+	printf '"gpon":{'
+	printf '"state":%s,' "$(qs "$gstate")"
+	printf '"serial":%s,' "$(qs "$(printf '%s\n' "$ident_out" | timeout 5 sed -n 's/^serial[[:space:]]*//p' | timeout 5 head -n 1)")"
+	printf '"sn":%s,' "$(qs "$(gfield sn)")"
+	printf '"onu_id":%s,' "$(qs "$(gfield onu_id)")"
+	printf '"alloc_ids":%s,' "$(qs "$(gfield alloc_ids)")"
+	printf '"enc_ports":%s,' "$(qs "$(gfield enc_ports)")"
+	printf '"laser":%s,' "$(qs "$(gfield laser)")"
+	printf '"alarms":%s,' "$(qs "$(galarms)")"
+	printf '"alarm_status_text":%s,' "$(qs "$(capture alarm_status | clean)")"
+	printf '"onu_state_text":%s,' "$(qs "$(capture onu_state | clean)")"
+	printf '"status_present":%s,' "$present"
+	printf '"o_state":%s,' "$o_state"
+	printf '"in_state_s":%s,' "$in_state"
+	printf '"pon_mode":"%s",' "$PON_MODE_NAME"
+	printf '"pon_mode_source":%s,' "$(qs "$PON_MODE_SRC")"
+	printf '"pon_down_mbps":%s,' "$PON_DOWN"
+	printf '"pon_up_mbps":%s,' "$PON_UP"
+	printf '"pon_tol_dbm":%s,' "$pon_tol"
+	printf '"pon_id_text":%s,' "$pon_id_json"
+	printf '"optics":{'
+	printf '"vendor_name":%s,' "$(qs "$(optfield 'Vendor Name')")"
+	printf '"part_number":%s,' "$(qs "$(optfield 'Part Number')")"
+	printf '"temperature":%s,' "$(qs "$(optfield 'Temperature')")"
+	printf '"voltage":%s,' "$(qs "$(optfield 'Voltage')")"
+	printf '"bias_current":%s,' "$(qs "$(optfield 'Bias Current')")"
+	printf '"tx_power":%s,' "$(qs "$(optfield 'Tx Power')")"
+	printf '"rx_power":%s,' "$(qs "$(optfield 'Rx Power')")"
+	printf '"temp_c":%s,' "$temp_c"
+	printf '"volt_v":%s,' "$volt_v"
+	printf '"bias_ma":%s,' "$bias_ma"
+	printf '"tx_dbm":%s,' "$tx_dbm"
+	printf '"rx_dbm":%s' "$rx_dbm"
+	printf '}'
+	printf '},'
+	printf '"omci":{'
+	printf '"registered":%s,' "$(qs "$(oregistered)")"
+	printf '"frames_delivered":%s,' "$(qs "$(ofield frames_delivered)")"
+	printf '"dropped_unregistered":%s,' "$(qs "$(ofield dropped_unregistered)")"
+	printf '"cmd_requests":%s,' "$(qs "$(ofield cmd_requests)")"
+	printf '"cmd_replies":%s,' "$(qs "$(ofield cmd_replies)")"
+	printf '"mib_sync":%s,' "$(qs "$(printf '%s\n' "$state_out" | timeout 5 sed -n 's/^mib sync *: *//p' | timeout 5 head -n 1)")"
+	printf '"reregister":%s' "$(qs "$(printf '%s\n' "$state_out" | timeout 5 sed -n 's/^reregister *: *//p' | timeout 5 head -n 1)")"
+	printf '},'
+	printf '"state":%s,' "$(qs "$state_out")"
+	printf '"vlan":%s,' "$(qs "$vlan_out")"
+	printf '"provision":{'
+	printf '"rows":%s,' "$(pnum rows "$prov")"
+	printf '"tconts":%s,' "$(pnum tconts "$prov")"
+	printf '"gem_ports":%s,' "$(pnum gem_ports "$prov")"
+	printf '"vlans":%s,' "$(pnum vlans "$prov")"
+	printf '"traffic_descriptors":%s,' "$(pnum traffic_descriptors "$prov")"
+	printf '"services":%s,' "$(pnum services "$prov")"
+	printf '"mib_data_sync":%s' "$(pnum mib_data_sync "$prov")"
+	printf '},'
+	printf '"provision_text":%s,' "$(qs "$prov")"
+	printf '"services":%s,' "$(qs "$conn_out")"
+	printf '%s,' "$(trafficjson)"
+	printf '%s,' "$(sysjson)"
+	printf '"host":{'
+	printf '"lane_setting":%s,' "$(mode_json "$lane_setting")"
+	printf '"lane_running":%s,' "$(mode_json "$lane_running")"
+	printf '"link":%s' "$link"
+	printf '}'
+	printf '}\n'
+}
+
+# jlines: stdin -> one JSON object {"lines":[...]}, one string per input line.
+# Backslash, quote and every control character are escaped, so a dump that
+# contains tabs, CRs or stray escape bytes still gives valid JSON. The bound
+# must outlast the twelve 10 s class reads that feed the pipe, or a slow class
+# would kill awk mid-array.
+jlines() {
+	timeout 150 awk '
+		BEGIN {
+			for (i = 1; i < 32; i++) ctl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+			ctl["\t"] = "\\t"
+			ctl["\r"] = "\\r"
+			ctl["\b"] = "\\b"
+			ctl["\f"] = "\\f"
+			ctl[sprintf("%c", 127)] = "\\u007f"
+			printf "{\"lines\":["
+		}
+		{
+			s = $0
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				if (c in ctl) out = out ctl[c]
+				else if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else out = out c
+			}
+			printf "%s\"%s\"", (n++ ? "," : ""), out
+		}
+		END { printf "]}\n" }'
+}
+
+# topclass CLASS: the "# class" marker and the raw `omcli mib get CLASS` rows.
+# A failed or timed-out read prints nothing beyond the marker.
+topclass() {
+	printf '# class %s\n' "$1"
+	timeout 10 "$OMCLI" mib get "$1" 2>/dev/null </dev/null
+	return 0
+}
+
+# topology: the raw MIB rows for the classes the OMCI topology page draws, in
+# parent-to-child order, as one JSON object. Read-only.
+topology() {
+	for c in 262 268 266 281 130 47 45 11 329 134 84 171; do
+		topclass "$c"
+	done | jlines
+}
+
+# l2json: the switch L2 table as one JSON object. Every valid row carries the
+# MAC, the source port (0 host SFP, 2 PON, 3 CPU/management), VID, state, type
+# and index. Read-only. An absent diag or an empty table gives an empty list.
+l2json() {
+	if ! command -v "$DIAG" >/dev/null 2>&1; then
+		printf '{"rows":[],"count":0}\n'
+		return 0
+	fi
+	timeout 10 "$DIAG" l2-table get all 2>/dev/null </dev/null | timeout 10 awk '
+		BEGIN { printf "{\"rows\":["; n = 0 }
+		/^[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f][ \t]/ {
+			port = ($2 ~ /^[0-9]+$/) ? $2 : "null"
+			vid = ($5 ~ /^[0-9]+$/) ? $5 : "null"
+			state = ($6 ~ /^[A-Za-z]+$/) ? $6 : "unknown"
+			type = ($9 ~ /^[A-Za-z]+$/) ? $9 : "unknown"
+			idx = ($11 ~ /^0x[0-9A-Fa-f]+$/) ? $11 : "null"
+			tag = ($12 ~ /^[A-Za-z]+$/) ? $12 : ""
+			printf "%s{\"mac\":\"%s\",\"port\":%s,\"vid\":%s,\"state\":\"%s\",\"type\":\"%s\",\"index\":%s,\"tag\":\"%s\"}",
+				(n++ ? "," : ""), $1, port, vid, state, type,
+				(idx == "null" ? "null" : "\"" idx "\""), tag
+		}
+		END { printf "],\"count\":%d}\n", n }'
+}
+
+case "${1:-}" in
+summary)
+	[ $# -eq 1 ] || usage
+	summary
+	;;
+topology)
+	[ $# -eq 1 ] || usage
+	topology
+	;;
+l2)
+	[ $# -eq 1 ] || usage
+	l2json
+	;;
+*)
+	usage
+	;;
+esac

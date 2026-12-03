@@ -1,0 +1,119 @@
+{
+	"admin/network/odi": {
+		"title": "XPON / OMCI",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "odi/gpon"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/system/flash/odi": {
+		"title": "XPON firmware",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "odi/firmware"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/network/odi-vlan": {
+		"title": "XPON VLAN",
+		"order": 63,
+		"action": {
+			"type": "view",
+			"path": "odi/vlan"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi": {
+		"title": "XPON",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "odi/status"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi-diagnostics": {
+		"title": "XPON Diagnostics",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "odi/diagnostics"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi-fibre": {
+		"title": "XPON Fibre / SFP",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "odi/fibre"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi-channels": {
+		"title": "XPON Channels",
+		"order": 63,
+		"action": {
+			"type": "view",
+			"path": "odi/channels"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi-omci": {
+		"title": "XPON OMCI database",
+		"order": 64,
+		"action": {
+			"type": "view",
+			"path": "odi/omci-db"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	},
+	"admin/status/odi-stats": {
+		"title": "XPON Statistics",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "odi/statistics"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-odi"
+			]
+		}
+	}
+}

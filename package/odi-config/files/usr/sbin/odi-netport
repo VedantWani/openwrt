@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-netport -- point the management bridge at the host port of the stack
+# that is actually running.
+#
+# Both images share the rootfs_data overlay, and therefore /etc/config. The
+# odi-oss image exposes the host port as eth0.2; the open-dfp DSA image exposes
+# it as sfp. A single stored port name cannot be right for both, so this runs
+# before netifd (S19) and rewrites the bridge port every boot:
+#
+#   /sys/class/net/sfp exists  -> sfp   (DSA)
+#   otherwise                  -> eth0.2 (odi-oss)
+#
+# It also names the bridge device section br0, because the odi-oss base config
+# has it anonymous (@device[0]) and the DSA uci-defaults addresses network.br0.
+# It changes only the port list and the section name; the address, proto and
+# everything else are left alone. DRY_RUN=1 prints the change and commits
+# nothing; NET_DIR can point at a fake /sys/class/net for a host test.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+NET_DIR=${NET_DIR:-/sys/class/net}
+PORT_DSA=${PORT_DSA:-sfp}
+PORT_ODI=${PORT_ODI:-eth0.2}
+DRY_RUN=${DRY_RUN:-0}
+LOG=${LOG:-/var/log/odi-netport.log}
+
+log() {
+	echo "odi-netport: $*" >>"$LOG" 2>/dev/null || true
+}
+
+if [ -d "$NET_DIR/$PORT_DSA" ]; then
+	port=$PORT_DSA
+else
+	port=$PORT_ODI
+fi
+
+sect=
+if uci -q get network.br0 >/dev/null 2>&1; then
+	sect=network.br0
+else
+	# The odi-oss base config names the device anonymously. Rename the one
+	# whose name option is br0, so both images and the DSA uci-defaults can
+	# address network.br0.
+	for s in $(uci -q show network 2>/dev/null |
+		sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br0'$/\1/p"); do
+		if uci -q rename "network.$s=br0" 2>/dev/null; then
+			sect=network.br0
+			break
+		fi
+	done
+fi
+
+if [ -z "$sect" ]; then
+	log "no br0 device section; nothing changed"
+	exit 0
+fi
+
+cur=$(uci -q get "$sect.ports" 2>/dev/null)
+if [ "$cur" = "$port" ]; then
+	exit 0
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+	echo "would set $sect.ports=$port (was ${cur:-unset})"
+	exit 0
+fi
+
+uci -q delete "$sect.ports"
+if ! uci -q add_list "$sect.ports=$port" || ! uci -q commit network; then
+	log "could not set $sect.ports=$port (was ${cur:-unset})"
+	exit 1
+fi
+log "set $sect.ports=$port (was ${cur:-unset})"
+exit 0

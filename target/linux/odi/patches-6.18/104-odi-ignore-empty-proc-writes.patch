@@ -1,0 +1,25 @@
+--- a/drivers/net/ethernet/odi/odi_init.c
++++ b/drivers/net/ethernet/odi/odi_init.c
+@@ -122,6 +122,11 @@
+ 	name[n] = 0;
+ 	while (n > 0 && (name[n - 1] == '\n' || name[n - 1] == ' '))
+ 		name[--n] = 0;
++	/* A libc can flush the newline of "echo verb" as a write of its own
++	 * (musl, with an unbuffered or line-split stdout). That is not a verb:
++	 * accept it, so the writer's exit status is the verb's, not the newline's. */
++	if (!name[0])
++		return count;
+ 	arg = strchr(name, ' ');
+ 	if (arg) {
+ 		*arg++ = 0;
+--- a/drivers/net/ethernet/odi/odi_omci.c
++++ b/drivers/net/ethernet/odi/odi_omci.c
+@@ -571,6 +571,8 @@
+ 		return -EFAULT;
+ 	buf[len] = '\0';
+ 	buf[strcspn(buf, "\r\n")] = '\0'; /* drop a trailing newline, echo adds one */
++	if (!buf[0])
++		return count; /* a newline flushed as a write of its own (musl) */
+ 	if (strcmp(buf, "switch_init") != 0)
+ 		return -EINVAL;
+ 

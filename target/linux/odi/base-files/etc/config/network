@@ -1,0 +1,27 @@
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+# odi-oss: the odi NIC demuxes host-port frames to eth0.2, the per-port device
+# for the host side. Only eth0.2 is a bridge port: with eth0 in br0 too the
+# switch returns the stick's own frames on eth0 and the bridge floods out of it
+# (odi-oss network.sh does the same). eth0, the parent, is brought up by
+# odi-switch-boot, which also sets the stored MAC on both devices.
+#
+# DSA image: /etc/uci-defaults/90-odi-dsa-network rewrites the ports list of
+# section br0 to 'sfp' on first boot (the DSA switch exposes the host port as
+# the sfp netdev). Keep the section named so that script can address it.
+config device 'br0'
+	option name 'br0'
+	option type 'bridge'
+	list ports 'eth0.2'
+
+# Management address for this deployment. Change ipaddr/netmask here
+# (and rebuild) to put the stick on a different LAN.
+config interface 'lan'
+	option device 'br0'
+	option proto 'static'
+	option ipaddr '192.168.200.4'
+	option netmask '255.255.255.0'

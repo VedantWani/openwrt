@@ -1,0 +1,310 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-firmware status
+# odi-firmware flash <image.tar>
+# odi-firmware commit
+# odi-firmware cancel
+# odi-firmware backup
+# odi-firmware restore <backup.tar.gz>
+#
+# Front end for the two firmware slots (k0+r0, k1+r1) and the nv environment
+# the bootloader reads. Every command prints one JSON object on stdout.
+#
+# flash writes only the INACTIVE slot, through /etc/scripts/fwu.sh, which
+# refuses the running slot itself. Nothing here writes the running slot or
+# touches /var/config. Every nv and fwu call is bounded with timeout.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+# DSA image: the open-dfp backend replaces the odi-oss one. Dispatch
+# before any odi-oss /proc or omcli work, so the existing LuCI views
+# keep their paths (odi-status/odi-diag/odi-firmware) on both images.
+if [ -x /usr/sbin/dsa-firmware ]; then exec /usr/sbin/dsa-firmware "$@"; fi
+
+FWU=${FWU:-/etc/scripts/fwu.sh}
+PROC_MTD=${PROC_MTD:-/proc/mtd}
+PROC_CMDLINE=${PROC_CMDLINE:-/proc/cmdline}
+FWU_TIMEOUT=180
+NV_TIMEOUT=10
+BACKUP=${BACKUP:-/tmp/odi-backup.tar.gz}
+SYSUPGRADE=${SYSUPGRADE:-/sbin/sysupgrade}
+SYSUPGRADE_CONF=${SYSUPGRADE_CONF:-/etc/sysupgrade.conf}
+
+usage() {
+	echo "usage: odi-firmware status | odi-firmware flash <image.tar> | odi-firmware commit | odi-firmware cancel | odi-firmware backup | odi-firmware restore <backup.tar.gz>" >&2
+	exit 2
+}
+
+# jstr: stdin -> body of a JSON string (see odi-status)
+jstr() {
+	tr '\t\r' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		awk 'NR>1{printf "%s", "\\n"} {printf "%s", $0}'
+}
+
+# qs TEXT: TEXT as a quoted JSON string
+qs() {
+	printf '"%s"' "$(printf '%s' "$1" | jstr)"
+}
+
+# num VALUE: VALUE as a bare JSON number, or null when it is empty
+num() {
+	if [ -n "$1" ]; then printf '%s' "$1"; else printf 'null'; fi
+}
+
+# fail TEXT [OUTPUT]: a failure object, then exit 1
+fail() {
+	if [ $# -ge 2 ]; then
+		printf '{"ok":false,"error":%s,"output":%s}\n' "$(qs "$1")" "$(qs "$2")"
+	else
+		printf '{"ok":false,"error":%s}\n' "$(qs "$1")"
+	fi
+	exit 1
+}
+
+# nv_get KEY: the primary env copy's value of KEY, or nothing
+nv_get() {
+	timeout "$NV_TIMEOUT" /bin/nv getenv "$1" 2>/dev/null | sed -n "s/^$1=//p" | sed -n '1p'
+}
+
+# nv_fb KEY: the fallback env copy's value of KEY, or nothing
+nv_fb() {
+	timeout "$NV_TIMEOUT" /bin/nv fallback "$1" 2>/dev/null | sed -n "s/^$1=//p" | sed -n '1p'
+}
+
+# pick KEY: the value of KEY from the primary copy if it is a number, else
+# from the fallback copy if that is one, else nothing
+pick() {
+	_v=$(nv_get "$1")
+	case "$_v" in
+	''|*[!0-9]*) _v=$(nv_fb "$1") ;;
+	esac
+	case "$_v" in
+	''|*[!0-9]*) _v= ;;
+	esac
+	printf '%s' "$_v"
+}
+
+# vget KEY: a text value (a version string) from the primary copy, else the
+# fallback copy
+vget() {
+	_v=$(nv_get "$1")
+	[ -n "$_v" ] || _v=$(nv_fb "$1")
+	printf '%s' "$_v"
+}
+
+# running_slot: 0 or 1 for the slot the box is running, nothing if unknown.
+# The kernel command line names the rootfs as root=31:N. It can contain two
+# /proc/mtd names mtdN as r0 or r1. Failing that, the env says sw_active.
+running_slot() {
+	# when the kernel has a built-in root and U-Boot appends its own; the
+	# kernel uses the first (the built-in), so take the first token. Taking
+	# the last reported slot 1 while the running rootfs was r0.
+	_n=$(tr ' ' '\n' < "$PROC_CMDLINE" 2>/dev/null |
+		sed -n 's/^root=31:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+	if [ -n "$_n" ]; then
+		_name=$(awk -v m="mtd$_n:" '$1 == m { print $NF; exit }' "$PROC_MTD" 2>/dev/null | tr -d '"')
+		case "$_name" in
+		r0) printf '0'; return 0 ;;
+		r1) printf '1'; return 0 ;;
+		esac
+	fi
+	_v=$(pick sw_active)
+	case "$_v" in
+	0|1) printf '%s' "$_v"; return 0 ;;
+	esac
+	return 1
+}
+
+cmd_status() {
+	r=$(running_slot) || r=
+	c=$(pick sw_commit)
+	t=$(pick sw_tryactive)
+	case "$c" in 0|1) ;; *) c= ;; esac
+	case "$t" in 0|1|2) ;; *) t= ;; esac
+
+	# trial: running something other than the committed slot, or a trial
+	# slot is pending in sw_tryactive
+	trial=false
+	if [ -n "$r" ] && [ -n "$c" ] && [ "$r" != "$c" ]; then trial=true; fi
+	case "$t" in 0|1) trial=true ;; esac
+
+	# next: where the bootloader goes on the next boot
+	case "$t" in
+	0|1) next=$t ;;
+	*) next=$c ;;
+	esac
+
+	inactive=
+	if [ -n "$r" ]; then inactive=$((1 - r)); fi
+
+	# commit only makes sense when running a slot that is not yet committed
+	can_commit=false
+	if [ -n "$r" ] && [ -n "$c" ] && [ "$r" != "$c" ]; then can_commit=true; fi
+
+	printf '{"running":%s,"committed":%s,"tryactive":%s,"next":%s,"trial":%s,"inactive":%s,"versions":{"0":%s,"1":%s},"can_commit":%s}\n' \
+		"$(num "$r")" "$(num "$c")" "$(num "$t")" "$(num "$next")" "$trial" \
+		"$(num "$inactive")" \
+		"$(qs "$(vget sw_version0)")" "$(qs "$(vget sw_version1)")" \
+		"$can_commit"
+}
+
+cmd_flash() {
+	[ $# -eq 1 ] || usage
+	tar=$1
+	case "$tar" in
+	/*) ;;
+	*) tar="$(pwd)/$tar" ;;
+	esac
+	if [ ! -f "$tar" ] || [ -L "$tar" ] || [ ! -s "$tar" ]; then
+		fail "not a non-empty regular file: $1"
+	fi
+
+	r=$(running_slot) || r=
+	case "$r" in
+	0|1) ;;
+	*) fail "cannot determine the running slot; refusing to flash" ;;
+	esac
+	slot=$((1 - r))
+
+	members=$(timeout 60 tar -tf "$tar" 2>/dev/null | sed 's#^\./##')
+	[ -n "$members" ] || fail "cannot list $1 (not a tar file, or tar failed)"
+	for m in fwu.sh rootfs uImage md5.txt; do
+		printf '%s\n' "$members" | grep -qx "$m" ||
+			fail "image $1 has no member $m"
+	done
+
+	[ -x "$FWU" ] || fail "$FWU is not installed"
+
+	# The work directory holds only fwu.sh and md5.txt. fwu.sh reads md5.txt
+	# from its working directory, so it runs from here, never from /.
+	work=/tmp/odi-fw.$$
+	rm -rf "$work"
+	mkdir -m 700 "$work" || fail "cannot create $work"
+	trap 'rm -rf "$work"' EXIT
+	(
+		cd "$work" &&
+		{ tar -xf "$tar" fwu.sh md5.txt 2>/dev/null ||
+			tar -xf "$tar" ./fwu.sh ./md5.txt 2>/dev/null; }
+	) || fail "cannot extract fwu.sh and md5.txt from $1"
+	[ -f "$work/fwu.sh" ] && [ -f "$work/md5.txt" ] ||
+		fail "cannot extract fwu.sh and md5.txt from $1"
+
+	out=$(cd "$work" && timeout "$FWU_TIMEOUT" "$FWU" "$slot" "$tar" 2>&1)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		fail "fwu.sh failed for slot $slot (exit $rc); the running slot $r was not touched" "$out"
+	fi
+
+	if ! timeout "$NV_TIMEOUT" /bin/nv setenv sw_tryactive "$slot" >/dev/null 2>&1; then
+		fail "slot $slot was written, but nv setenv sw_tryactive $slot failed" "$out"
+	fi
+
+	printf '{"ok":true,"slot":%s,"output":%s}\n' "$slot" "$(qs "$out")"
+}
+
+cmd_commit() {
+	r=$(running_slot) || r=
+	case "$r" in
+	0|1) ;;
+	*) fail "cannot determine the running slot; refusing to commit" ;;
+	esac
+	c=$(pick sw_commit)
+	# already committed: nothing to write, and the env partition is left alone
+	if [ "$c" = "$r" ]; then
+		printf '{"ok":true,"slot":%s,"note":"slot %s is already committed"}\n' "$r" "$r"
+		return 0
+	fi
+	if out=$(timeout "$NV_TIMEOUT" /bin/nv commit "$r" 2>&1); then
+		# Refresh /var/run/odi-slot so trial-guard sees the commit and
+		# releases its watchdog client without waiting for a reboot.
+		[ -x /etc/scripts/slot-state.sh ] && /etc/scripts/slot-state.sh >/dev/null 2>&1 || true
+		printf '{"ok":true,"slot":%s}\n' "$r"
+	else
+		fail "nv commit $r failed" "$out"
+	fi
+}
+
+cmd_cancel() {
+	if timeout "$NV_TIMEOUT" /bin/nv setenv sw_tryactive 2 >/dev/null 2>&1; then
+		[ -x /etc/scripts/slot-state.sh ] && /etc/scripts/slot-state.sh >/dev/null 2>&1 || true
+		printf '{"ok":true}\n'
+	else
+		fail "nv setenv sw_tryactive 2 failed"
+	fi
+}
+
+# cmd_backup: write the sysupgrade configuration backup to $BACKUP. The
+# odi-config package installs /etc/sysupgrade.conf with /tmp/config (the
+# jffs2 store mounted from mtd3, also seen as /var/config) and /etc/config.
+cmd_backup() {
+	[ $# -eq 0 ] || usage
+	[ -x "$SYSUPGRADE" ] || fail "$SYSUPGRADE is not installed"
+	if ! grep -qxs '/tmp/config' "$SYSUPGRADE_CONF" /lib/upgrade/keep.d/* 2>/dev/null; then
+		fail "the sysupgrade backup list does not include /tmp/config; install the odi-config keep.d entry"
+	fi
+	rm -f "$BACKUP"
+	out=$(timeout 120 "$SYSUPGRADE" -b "$BACKUP" 2>&1)
+	rc=$?
+	[ "$rc" -eq 0 ] || fail "sysupgrade -b failed (exit $rc)" "$out"
+	[ -s "$BACKUP" ] || fail "sysupgrade -b produced no file"
+	bytes=$(wc -c < "$BACKUP" | tr -d ' ')
+	printf '{"ok":true,"file":%s,"bytes":%s}\n' "$(qs "$BACKUP")" "$bytes"
+}
+
+# cmd_restore: restore a sysupgrade backup. This overwrites /tmp/config
+# (the odi store) and /etc/config; the caller must confirm first. It does
+# not reboot: the restored files take effect on the next boot.
+cmd_restore() {
+	[ $# -eq 1 ] || usage
+	tar=$1
+	case "$tar" in
+	/*) ;;
+	*) tar="$(pwd)/$tar" ;;
+	esac
+	if [ ! -f "$tar" ] || [ -L "$tar" ] || [ ! -s "$tar" ]; then
+		fail "not a non-empty regular file: $1"
+	fi
+	members=$(timeout 60 tar -tzf "$tar" 2>/dev/null)
+	[ -n "$members" ] || fail "cannot list $1 (not a gzip tar)"
+	printf '%s\n' "$members" | grep -qE '^(tmp/config/|etc/config/)' ||
+		fail "$1 does not contain tmp/config or etc/config"
+	if printf '%s\n' "$members" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+		fail "$1 contains an unsafe path"
+	fi
+	out=$(timeout 120 "$SYSUPGRADE" -r "$tar" 2>&1)
+	rc=$?
+	[ "$rc" -eq 0 ] || fail "sysupgrade -r failed (exit $rc)" "$out"
+	printf '{"ok":true,"file":%s,"note":"reboot to apply the restored configuration"}\n' "$(qs "$tar")"
+}
+
+case "${1:-}" in
+status)
+	[ $# -eq 1 ] || usage
+	cmd_status
+	;;
+flash)
+	shift
+	cmd_flash "$@"
+	;;
+commit)
+	[ $# -eq 1 ] || usage
+	cmd_commit
+	;;
+cancel)
+	[ $# -eq 1 ] || usage
+	cmd_cancel
+	;;
+backup)
+	[ $# -eq 1 ] || usage
+	cmd_backup
+	;;
+restore)
+	shift
+	cmd_restore "$@"
+	;;
+*)
+	usage
+	;;
+esac

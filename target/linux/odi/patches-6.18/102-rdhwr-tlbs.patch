@@ -1,0 +1,37 @@
+--- a/arch/mips/mm/fault.c
++++ b/arch/mips/mm/fault.c
+@@ -27,6 +27,7 @@
+ #include <asm/ptrace.h>
+ #include <asm/highmem.h>		/* For VMALLOC_END */
+ #include <asm/traps.h>
++#include <asm/thread_info.h>
+ #include <linux/kdebug.h>
+ 
+ int show_unhandled_signals = 1;
+@@ -49,6 +50,26 @@
+ 
+ 	static DEFINE_RATELIMIT_STATE(ratelimit_state, 5 * HZ, 10);
+ 
++#ifdef CONFIG_CPU_R3000
++	/*
++	 * RLX5281 test workaround: musl reads the TLS pointer with
++	 * "rdhwr $3, $29" (0x7c03e83b). The core decodes that encoding as a
++	 * store and raises a TLB-store fault on address 0 instead of RI, so
++	 * the normal rdhwr emulation never runs and init dies. Emulate the
++	 * one instruction the libc uses here.
++	 */
++	if (user_mode(regs) && address == 0) {
++		unsigned int opcode;
++
++		if (!get_user(opcode, (unsigned int __user *)regs->cp0_epc) &&
++		    opcode == 0x7c03e83b) {
++			regs->regs[3] = current_thread_info()->tp_value;
++			regs->cp0_epc += 4;
++			return;
++		}
++	}
++#endif
++
+ #if 0
+ 	printk("Cpu%d[%s:%d:%0*lx:%ld:%0*lx]\n", raw_smp_processor_id(),
+ 	       current->comm, current->pid, field, address, write,

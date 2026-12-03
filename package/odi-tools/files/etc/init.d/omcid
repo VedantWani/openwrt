@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# omcid under procd. Started by odi-pon after the switch/GPON verbs, not at
+# boot order on its own: omcid registers its receive path with odi_omci, and
+# gpondrv/gpondev clear that table.
+START=95
+USE_PROCD=1
+
+# Busybox pidof matches this init script itself, and a shebang script's comm
+# is its own filename ("omcid"), so neither pidof nor /proc/PID/comm can
+# answer "is the daemon running" here. The executable can.
+#
+# The image build enables every init script. omcid must not start at S95 on
+# its own: odi-pon starts it after gpondrv/gpondev clear the redirect table.
+boot() { :; }
+
+# Busybox pidof matches this init script itself: its command line carries
+# "/etc/init.d/omcid", so pidof always said omcid was already running and the
+# service never started. Match the process name (comm) instead: only the
+# daemon is "omcid".
+omcid_running() {
+	local d
+	for d in /proc/[0-9]*; do
+		[ "$(readlink "$d/exe" 2>/dev/null)" = /bin/omcid ] && return 0
+	done
+	return 1
+}
+
+start_service() {
+	[ -x /bin/omcid ] || return 0
+	[ -e /var/config/modules.off ] && return 0
+	[ -e /etc/config/modules.off ] && return 0
+	# Only odi-pon may start omcid: it has run gpondrv/gpondev, which clear
+	# the redirect table. The flag keeps a stray "start" from racing them.
+	[ -e /var/run/odi-pon.start-omcid ] || return 0
+	omcid_running && return 0
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/odi-omcid-start
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

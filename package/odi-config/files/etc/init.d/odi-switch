@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Switch SDK init before the network. START=19 sorts after odi-config (same
+# number, alphabetical), which has already mounted /var/config and created
+# /var/run and /var/log, and before netifd (S20): br0 must not come up on a
+# switch nobody programmed.
+START=19
+
+boot() {
+	/usr/sbin/odi-switch-boot
+}

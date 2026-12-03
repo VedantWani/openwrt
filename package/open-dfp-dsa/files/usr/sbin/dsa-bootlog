@@ -1,0 +1,149 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# dsa-bootlog -- keep the DSA trial's boot evidence across the automatic
+# reset to slot 0.
+#
+# The DSA image's /var/log is tmpfs, so a failed trial loses it. /var/config
+# is the mtd3 "config" jffs2 (about 240 KiB, shared by both slots) and is the
+# preferred target. /overlay is the per-slot rootfs_data and is only the
+# fallback. The worker writes only when the DSA rootfs is running: the
+# odi-oss fallback has no /etc/init.d/dsa-trial and exits at once, and safe
+# mode exits too.
+#
+#   dsa-bootlog early   S20, after odi-config (S19) mounts /var/config and
+#                       before dsa-trial and netifd: cmdline, mtd, netdevs,
+#                       early dmesg. A failure before userspace leaves only
+#                       this section.
+#   dsa-bootlog late    S93, after dsa-pon-boot (S92): full dmesg, syslog
+#                       tail, links, addresses, br0, network, trial status,
+#                       VLAN-mode check, PON-boot log tail, boot count, ps.
+#
+# Destination: $OUT if set. Otherwise $CONFIG_DIR/dsa-boot.log when that
+# directory is a mount point and writable, else $OVERLAY_DIR/dsa-boot.log when
+# writable, else nothing. The file is capped at MAX bytes (keeps the tail) and
+# synced. Read it, then delete it:
+#   rm /var/config/dsa-boot.log
+#
+# Every path is overridable so host tests can run it: TRIAL_INIT, SAFE_FLAG,
+# CONFIG_DIR, OVERLAY_DIR, MOUNTS, PROC, SYSNET, PON_LOG, TRIAL_BIN, VLAN_BIN.
+# Uses only POSIX sh and coreutils/busybox applets.
+set -u
+
+CONFIG_DIR=${CONFIG_DIR:-/var/config}
+OVERLAY_DIR=${OVERLAY_DIR:-/overlay}
+MOUNTS=${MOUNTS:-/proc/mounts}
+MAX=${MAX:-32768}
+TRIAL_INIT=${TRIAL_INIT:-/etc/init.d/dsa-trial}
+SAFE_FLAG=${SAFE_FLAG:-/var/run/safe-mode}
+PROC=${PROC:-/proc}
+SYSNET=${SYSNET:-/sys/class/net}
+PON_LOG=${PON_LOG:-/var/log/dsa-pon-boot.log}
+TRIAL_BIN=${TRIAL_BIN:-/usr/sbin/dsa-trial}
+VLAN_BIN=${VLAN_BIN:-/usr/sbin/dsa-vlan-mode}
+MODE=${1:-}
+
+# Only the DSA rootfs ships the trial init. The odi-oss fallback must not
+# write this file.
+[ -e "$TRIAL_INIT" ] || exit 0
+# And never in safe mode: the log is for a normal DSA trial.
+[ -e "$SAFE_FLAG" ] && exit 0
+
+case "$MODE" in
+early | late) ;;
+*)
+	echo "usage: dsa-bootlog early|late" >&2
+	exit 2
+	;;
+esac
+
+# is_mount DIR: DIR appears as a mount point in $MOUNTS. /var is a symlink to
+# /tmp on this image, so the kernel records /var/config as /tmp/config; resolve
+# the path before giving up.
+is_mount() {
+	grep -q " $1 " "$MOUNTS" 2>/dev/null && return 0
+	# The image's /var is a symlink to /tmp; accept either recorded path even
+	# if readlink -f is unavailable in the target busybox.
+	case "$1" in
+	/var/config) grep -qE ' /(var|tmp)/config ' "$MOUNTS" 2>/dev/null && return 0 ;;
+	esac
+	_r=$(readlink -f "$1" 2>/dev/null) || return 1
+	[ -n "$_r" ] && [ "$_r" != "$1" ] &&
+		grep -q " $_r " "$MOUNTS" 2>/dev/null
+}
+
+# Choose the destination unless OUT was given explicitly.
+if [ -z "${OUT:-}" ]; then
+	if [ -d "$CONFIG_DIR" ] && [ -w "$CONFIG_DIR" ] && is_mount "$CONFIG_DIR"; then
+		OUT=$CONFIG_DIR/dsa-boot.log
+	elif [ -d "$OVERLAY_DIR" ] && [ -w "$OVERLAY_DIR" ]; then
+		OUT=$OVERLAY_DIR/dsa-boot.log
+	else
+		exit 0
+	fi
+fi
+
+# Give up quietly if the destination cannot be appended to.
+: >>"$OUT" 2>/dev/null || exit 0
+
+# sec TITLE COMMAND...: a titled section; stderr is folded into the log.
+sec() {
+	printf -- '--- %s ---\n' "$1"
+	shift
+	"$@" 2>&1
+}
+
+# have NAME: NAME is an executable on PATH or an absolute executable path.
+have() {
+	case "$1" in
+	/*) [ -x "$1" ] ;;
+	*) command -v "$1" >/dev/null 2>&1 ;;
+	esac
+}
+
+early_body() {
+	sec cmdline cat "$PROC/cmdline"
+	sec mtd cat "$PROC/mtd"
+	sec netdevs ls -l "$SYSNET"
+	sec dmesg dmesg
+}
+
+late_body() {
+	# The early section is the only evidence if the boot dies before late;
+	# keep the late dmesg bounded so the 32 KiB cap is less likely to drop it.
+	sec dmesg sh -c 'dmesg | tail -n 300'
+	if have logread; then
+		sec "syslog tail" sh -c 'logread | tail -n 200'
+	fi
+	sec links ip -o link
+	sec addrs ip -4 -o addr
+	sec br0 ls "$SYSNET/br0/brif"
+	sec network uci -q show network.br0
+	if have "$TRIAL_BIN"; then
+		sec trial "$TRIAL_BIN" status
+	fi
+	if have "$VLAN_BIN"; then
+		sec vlan "$VLAN_BIN" --check
+	fi
+	sec pon-boot tail -n 20 "$PON_LOG"
+	sec boot-count cat "$CONFIG_DIR/dsa-boot-count"
+	sec processes ps
+}
+
+{
+	printf '===== %s %s =====\n' "$MODE" "$(date 2>/dev/null || echo no-date)"
+	printf 'uptime: %s\n' "$(cat "$PROC/uptime" 2>/dev/null)"
+	case "$MODE" in
+	early) early_body ;;
+	late) late_body ;;
+	esac
+	printf '\n'
+} >>"$OUT" 2>&1
+
+# Cap: keep the newest MAX bytes.
+_sz=$(wc -c <"$OUT" 2>/dev/null || echo 0)
+if [ "$_sz" -gt "$MAX" ]; then
+	tail -c "$MAX" "$OUT" >"$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT"
+fi
+sync
+exit 0

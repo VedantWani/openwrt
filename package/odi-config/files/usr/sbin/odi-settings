@@ -1,0 +1,213 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# odi-settings get
+# odi-settings set KEY=VALUE ...
+#
+# Backend for the LuCI GPON/OMCI page. It reads and writes the odi-oss config
+# store through /etc/scripts/flash (the same accessor omcid and the boot
+# scripts use), then asks apply.sh to reload the part that changed. No UCI: the
+# stick's config partition is a jffs2 store with lastgood.xml/lastgood_hs.xml +
+# odi.conf, not an OpenWrt overlay.
+#
+# Each key is stored first. Then the key is mapped to the apply.sh verb that
+# makes it take effect (best effort; a verb that is missing or fails makes the
+# command exit nonzero):
+#
+#   OMCI_GEM_US_RATE                     omci (takes effect at the rebuild)
+#   OLT_SW_DOWNLOAD OMCI_ACCEPT_REBOOT
+#   OMCI_UNI_LOCK OMCI_TCONT_ALLOC_UNSET read live, no apply needed
+#   and every other OMCI/identity key    omci
+#   VLAN_*                               omci-live
+#   ELAN_MAC_ADDR                        stored only (odi-switch-boot sets
+#                                        the MAC at boot)
+#   ODI_LASER_UNVERIFIED                 stored only (read by the boot)
+#   HOST_*                               stored only (next boot/trial)
+#   SYSLOG_SERVER NTP_SERVER IGMP_* MLD_*
+#   SFP_HOST_DDM GPON_DYING_GASP GPON_KEEP_DISABLE
+#                                        stored only (the odi-oss service
+#                                        wrappers are not part of this port)
+#
+# When several keys need OMCI, omci runs once and covers omci-live.
+set -u
+
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+FLASH=${FLASH:-/etc/scripts/flash}
+APPLY=${APPLY:-/etc/scripts/apply.sh}
+
+# Every key the page may read or write. Keep this list in sync with the
+# fields in luci-app-odi/htdocs/.../odi/gpon.js.
+KEYS="
+GPON_SN GPON_PLOAM_PASSWD LOID LOID_PASSWD GPON_ONU_MODEL ONU_HW_VERSION ONU_VENDOR_ID
+ELAN_MAC_ADDR
+OMCI_ACCEPT_REBOOT OLT_SW_DOWNLOAD OMCI_UNKNOWN_ME_OK OMCI_FIXED_ME
+OMCI_PRIVATE_ME OMCI_VEIP OMCI_VEIP_SLOT_ID OMCI_POTS_PORTS
+OMCI_POTS_SLOT_ID OMCI_UNI_LOCK
+OMCI_VENDOR_PRODUCT_CODE OMCI_SW_VER1 OMCI_SW_VER2 OMCC_VER
+OMCI_GEM_US_RATE OMCI_TCONT_ALLOC_UNSET
+VLAN_CFG_TYPE VLAN_MANU_MODE VLAN_MANU_TAG_VID VLAN_MANU_TAG_PRI
+VLAN_EAPOL_UNTAGGED
+HOST_SERDES HOST_AUTONEG
+SYSLOG_SERVER NTP_SERVER
+IGMP_SNOOPING IGMP_PON_DROP MLD_SNOOPING SFP_HOST_DDM
+GPON_DYING_GASP GPON_KEEP_DISABLE ODI_LASER_UNVERIFIED
+"
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+get_one() {
+	out=$("$FLASH" get "$1" 2>/dev/null) || return 0
+	case "$out" in
+	"GET fail"|"GET fail."*) printf '' ;;
+	*) printf '%s' "${out#*=}" ;;
+	esac
+}
+
+# verb_for KEY: the apply.sh verb for KEY, "none" when it is stored only
+verb_for() {
+	case "$1" in
+	SYSLOG_SERVER|NTP_SERVER|IGMP_*|MLD_*) echo none ;;
+	SFP_HOST_DDM) echo none ;;
+	LAN_*) echo none ;;
+	OLT_SW_DOWNLOAD|OMCI_ACCEPT_REBOOT|OMCI_UNI_LOCK) echo none ;;
+	OMCI_TCONT_ALLOC_UNSET) echo none ;;
+	GPON_DYING_GASP|GPON_KEEP_DISABLE|ODI_LASER_UNVERIFIED) echo none ;;
+	ELAN_MAC_ADDR) echo none ;;
+	HOST_*) echo none ;;
+	VLAN_*) echo omci-live ;;
+	*) echo omci ;;
+	esac
+}
+
+# run_apply VERB: run apply.sh VERB, nonzero with a message on failure
+run_apply() {
+	if [ ! -x "$APPLY" ]; then
+		echo "apply.sh not found at $APPLY; $1 not applied" >&2
+		return 1
+	fi
+	if ! "$APPLY" "$1"; then
+		echo "apply.sh $1 failed" >&2
+		return 1
+	fi
+	return 0
+}
+
+case "${1:-}" in
+get)
+	printf '{'
+	sep=
+	for k in $KEYS; do
+		v=$(get_one "$k")
+		printf '%s"%s":"%s"' "$sep" "$k" "$(json_escape "$v")"
+		sep=,
+	done
+	printf '}\n'
+	;;
+set)
+	shift
+	rc=0
+	host_changed=0
+	reboot_needed=0
+	stored_only=0
+	want=
+	for kv in "$@"; do
+		case "$kv" in
+		*=*) ;;
+		*) echo "bad argument: $kv" >&2; rc=1; continue ;;
+		esac
+		k=${kv%%=*}
+		v=${kv#*=}
+		case " $(printf '%s' "$KEYS" | tr '\n' ' ') " in
+		*" $k "*) ;;
+		*) echo "unknown key: $k" >&2; rc=1; continue ;;
+		esac
+		case "$k" in
+		ELAN_MAC_ADDR)
+			# odi-switch-boot reads a bare 12-digit value at boot, so
+			# accept the separators an operator may paste and store the
+			# lower-case hex form.
+			mac=$(printf '%s' "$v" | sed 's/[[:space:]:.-]//g' | tr 'A-F' 'a-f')
+			valid=1
+			[ "${#mac}" -eq 12 ] || valid=0
+			case "$mac" in
+			*[!0-9a-f]*) valid=0 ;;
+			esac
+			if [ "$valid" != 1 ]; then
+				echo "ELAN_MAC_ADDR: '$v' is not a 12-digit hex MAC (0-9, A-F; ':', '-', '.' and spaces are ignored)" >&2
+				rc=1
+				continue
+			fi
+			v=$mac
+			;;
+		esac
+		# Only a changed key is written and applied. Saving a page that
+		# shows empty defaults must not clear or re-apply unrelated keys.
+		old=$(get_one "$k")
+		[ "$old" = "$v" ] && continue
+		if ! "$FLASH" set "$k" "$v" >/dev/null; then
+			echo "flash set $k failed" >&2
+			rc=1
+		fi
+		case "$k" in
+		LOID)
+			"$FLASH" set LOID_OLD "$v" >/dev/null || rc=1
+			;;
+		LOID_PASSWD)
+			"$FLASH" set LOID_PASSWD_OLD "$v" >/dev/null || rc=1
+			;;
+		HOST_SERDES|HOST_AUTONEG)
+			host_changed=1
+			;;
+		esac
+		verb=$(verb_for "$k")
+		case "$verb" in
+		none)
+			case "$k" in
+			HOST_*|OMCI_TCONT_ALLOC_UNSET|OLT_SW_DOWNLOAD|OMCI_ACCEPT_REBOOT|OMCI_UNI_LOCK) ;;
+			SYSLOG_SERVER|NTP_SERVER|IGMP_*|MLD_*|SFP_HOST_DDM|GPON_DYING_GASP|GPON_KEEP_DISABLE)
+				stored_only=1 ;;
+			*) reboot_needed=1 ;;
+			esac
+			;;
+		*)
+			case " $want " in
+			*" $verb "*) ;;
+			*) want="$want $verb" ;;
+			esac
+			;;
+		esac
+	done
+
+	# omci reloads everything omci-live would, so it wins
+	case " $want " in
+	*" omci "*)
+		want=$(printf '%s' "$want" | sed 's/ *omci-live//')
+		;;
+	esac
+
+	# fixed order, one run per verb
+	for verb in syslog ntp igmp sfp network omci omci-live; do
+		case " $want " in
+		*" $verb "*)
+			run_apply "$verb" || rc=1
+			;;
+		esac
+	done
+
+	[ "$host_changed" = 1 ] &&
+		echo "host port settings take effect on the next boot/trial" >&2
+	[ "$stored_only" = 1 ] &&
+		echo "stored in odi.conf; this port does not consume this setting yet" >&2
+	[ "$reboot_needed" = 1 ] &&
+		echo "stored; takes effect after a reboot" >&2
+	exit "$rc"
+	;;
+*)
+	echo "usage: odi-settings get | odi-settings set KEY=VALUE ..." >&2
+	exit 2
+	;;
+esac

@@ -1,0 +1,73 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# One-shot VLAN mode for the open-dfp DSA bridge (S21, after netifd at S20).
+# It runs in the background so boot is not held up. netifd creates br0 and the
+# host port; omcid (S91) creates the gem* PON interfaces, which can come much
+# later, so when none exist yet the adapter runs again once one appears.
+# Skipped when /var/run/safe-mode or the test flag is set.
+START=21
+
+SAFE_FLAG=${SAFE_FLAG:-/var/run/safe-mode}
+TEST_FLAG=${TEST_FLAG:-/var/run/dsa-vlan-mode.test}
+VLAN_MODE=${VLAN_MODE:-/usr/sbin/dsa-vlan-mode}
+LOG=${LOG:-/var/log/dsa-vlan-mode.log}
+HOST_PORT=${HOST_PORT:-sfp}
+BR=${BR:-br0}
+SYSNET=${SYSNET:-/sys/class/net}
+WAIT_S=${WAIT_S:-60}
+GEM_WAIT_S=${GEM_WAIT_S:-900}
+
+note() {
+	echo "dsa-vlan-mode: $*" >> "$LOG" 2>/dev/null || true
+}
+
+# wait_secs N CMD...: run CMD once a second, up to N seconds.
+wait_secs() {
+	_n=$1
+	shift
+	_i=0
+	while [ "$_i" -lt "$_n" ]; do
+		"$@" && return 0
+		sleep 1
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+bridge_and_host() {
+	[ -d "$SYSNET/$BR" ] && [ -e "$SYSNET/$HOST_PORT" ]
+}
+
+have_gem() {
+	for _p in "$SYSNET"/gem*; do
+		[ -e "$_p" ] && return 0
+	done
+	return 1
+}
+
+vlan_mode_once() {
+	if [ -e "$SAFE_FLAG" ]; then
+		note "$SAFE_FLAG is set (safe mode); VLAN mode skipped"
+		return 0
+	fi
+	if [ -e "$TEST_FLAG" ]; then
+		note "$TEST_FLAG is set; VLAN mode skipped"
+		return 0
+	fi
+	if ! wait_secs "$WAIT_S" bridge_and_host; then
+		note "$BR and $HOST_PORT did not appear within ${WAIT_S}s; VLAN mode not applied"
+		return 1
+	fi
+	"$VLAN_MODE" --apply >> "$LOG" 2>&1
+	# gem* appear with omcid; apply again so the tagged GEM membership is set.
+	# The adapter is idempotent, so this is a no-op when nothing changed.
+	if ! have_gem; then
+		wait_secs "$GEM_WAIT_S" have_gem && "$VLAN_MODE" --apply >> "$LOG" 2>&1
+	fi
+	return 0
+}
+
+boot() {
+	( vlan_mode_once ) >/dev/null 2>&1 &
+}
