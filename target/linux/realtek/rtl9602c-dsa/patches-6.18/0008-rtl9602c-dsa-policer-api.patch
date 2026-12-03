@@ -1,0 +1,50 @@
+Subject: rtl9602c: use the OpenWrt 6.18 DSA policer API
+
+OpenWrt's generic 6.18 carries the v7.0/v7.2 backports 782 and 783, which
+replace struct dsa_mall_policer_tc_entry with struct flow_action_police
+(rate_bytes_ps) and add a netlink_ext_ack argument to port_policer_add().
+The open-dfp driver used the old type, so -Werror stopped the build. The
+rate arithmetic is unchanged: rate_bytes_ps is the old rate_bytes_per_sec.
+
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), adapted for the OpenWrt tree.
+---
+diff --git a/drivers/net/dsa/realtek/rtl9602c-offload.c b/drivers/net/dsa/realtek/rtl9602c-offload.c
+index 09aa6e7c9..ce3f56066 100644
+--- a/drivers/net/dsa/realtek/rtl9602c-offload.c
++++ b/drivers/net/dsa/realtek/rtl9602c-offload.c
+@@ -4420,6 +4420,7 @@ int rtl9602c_port_set_pcp_rewr(struct dsa_switch *ds, int port,
+  * @port: the port
+  * @policer: the rate; the burst is not programmed, as no bucket size is known
+  *	for this limiter
++ * @extack: netlink extended ack, unused
+  *
+  * The rate is in steps of 1000 bytes a second (8 kbit/s); one beyond the field
+  * is cut to its maximum, which does not limit.
+@@ -4427,10 +4428,11 @@ int rtl9602c_port_set_pcp_rewr(struct dsa_switch *ds, int port,
+  * Return: 0, or -ERANGE for a rate below one step.
+  */
+ int rtl9602c_port_policer_add(struct dsa_switch *ds, int port,
+-			      struct dsa_mall_policer_tc_entry *policer)
++			      const struct flow_action_police *policer,
++			      struct netlink_ext_ack *extack)
+ {
+ 	struct rtl9602c_priv *p = ds->priv;
+-	u64 units = div_u64(policer->rate_bytes_per_sec, 1000);
++	u64 units = div_u64(policer->rate_bytes_ps, 1000);
+ 
+ 	if (!units)
+ 		return -ERANGE;
+diff --git a/drivers/net/dsa/realtek/rtl9602c.h b/drivers/net/dsa/realtek/rtl9602c.h
+index 179514c4c..8588e5841 100644
+--- a/drivers/net/dsa/realtek/rtl9602c.h
++++ b/drivers/net/dsa/realtek/rtl9602c.h
+@@ -2772,7 +2772,8 @@ int rtl9602c_port_mirror_add(struct dsa_switch *ds, int port,
+ void rtl9602c_port_mirror_del(struct dsa_switch *ds, int port,
+ 			      struct dsa_mall_mirror_tc_entry *mirror);
+ int rtl9602c_port_policer_add(struct dsa_switch *ds, int port,
+-			      struct dsa_mall_policer_tc_entry *policer);
++			      const struct flow_action_police *policer,
++			      struct netlink_ext_ack *extack);
+ void rtl9602c_port_policer_del(struct dsa_switch *ds, int port);
+ int rtl9602c_port_pre_bridge_flags(struct dsa_switch *ds, int port,
+ 				   struct switchdev_brport_flags flags,

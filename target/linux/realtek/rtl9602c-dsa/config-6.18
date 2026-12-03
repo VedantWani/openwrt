@@ -1,15 +1,271 @@
-# ODI DFP-34X-2C2, open-dfp RTL9602C DSA kernel, stage 1 (PON off).
+# ODI DFP-34X-2C2, open-dfp RTL9602C DSA kernel (rtl9602c-dsa subtarget).
 #
-# Seed fragment for the rtl9602c-dsa subtarget. OpenWrt merges it on top of
-# target/linux/generic/config-6.18 and olddefconfig completes it. It holds
-# only the board, DSA, flash, GPIO and watchdog symbols that open-dfp's
-# stage-1 config (openwrt-port/dsa-port/config.stage1.fragment, Build E) needs
-# and that generic does not set. Top-level CONFIG_KERNEL_* from the OpenWrt
-# .config (config.kernel-diet) is appended after this file, as for odi-oss.
+# Seed fragment: OpenWrt merges it on top of target/linux/generic/config-6.18
+# and olddefconfig completes it. Three parts, in this order:
+#  1. The stock-slot size diet, inherited from the odi-oss seed
+#     (rtl9602c/config-6.18: MODULES, BPF, CRYPTO, NET_SCHED, WIRELESS, ...
+#     off). That diet is what lets the odi-oss kernel fit the 1328 KiB slot,
+#     and the OpenWrt userspace already runs on it. odi-only lines (MACH_RTL8686,
+#     RTL8686_*, ODI_*, the mtdparts=/root= command line) are dropped here.
+#  2. The board and DSA block below. It comes after part 1, so it overrides any
+#     inherited value it needs (GPIOLIB, NET_SWITCHDEV, I2C_CHARDEV).
+#  3. The top-level CONFIG_KERNEL_* diet in the OpenWrt .config
+#     (config.kernel-diet) is appended after this file, as for odi-oss.
 #
-# The odi-oss config (rtl9602c/config-6.18) is NOT used here: it carries
-# CONFIG_MACH_RTL8686, the mtdparts= and root= command line and the odi-oss
-# drivers. This kernel uses the DTB partition map and the loader's root=.
+# The flash map comes from the built-in DTB, and the loader supplies root=.
+# No mtdparts= and no root= in the built-in command line.
+
+# ---- 1. inherited stock-slot diet (odi-oss rtl9602c/config-6.18, odi-only lines dropped) ----
+CONFIG_CPU_R3000=y
+CONFIG_32BIT=y
+CONFIG_CPU_BIG_ENDIAN=y
+CONFIG_HZ_250=y
+CONFIG_HZ_PERIODIC=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
+CONFIG_EXPERT=y
+CONFIG_SLUB_TINY=y
+# CONFIG_IO_URING is not set
+# CONFIG_INET_DIAG is not set
+# CONFIG_MODULES is not set
+CONFIG_PROC_SYSCTL=y
+# CONFIG_IKCONFIG is not set
+# CONFIG_KALLSYMS is not set
+CONFIG_LOG_BUF_SHIFT=14
+# CONFIG_FTRACE is not set
+CONFIG_SYSVIPC=y
+# CONFIG_POSIX_MQUEUE is not set
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_JFFS2_FS=y
+CONFIG_JFFS2_ZLIB=y
+CONFIG_SHMEM=y
+CONFIG_TMPFS=y
+CONFIG_BLOCK=y
+CONFIG_MISC_FILESYSTEMS=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_FILE_DIRECT=y
+CONFIG_SQUASHFS_EMBEDDED=y
+CONFIG_SQUASHFS_FRAGMENT_CACHE_SIZE=1
+CONFIG_XZ_DEC=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+# CONFIG_SERIAL_8250_PCI is not set
+CONFIG_SERIAL_8250_NR_UARTS=1
+CONFIG_SERIAL_8250_RUNTIME_UARTS=1
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+# CONFIG_IPV6 is not set
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_VLAN_FILTERING=y
+CONFIG_VLAN_8021Q=y
+CONFIG_NETDEVICES=y
+CONFIG_ETHERNET=y
+# CONFIG_I2C_COMPAT is not set
+# CONFIG_I2C_HELPER_AUTO is not set
+# CONFIG_MOUSE_PS2_SYNAPTICS_SMBUS is not set
+# CONFIG_AIO is not set
+CONFIG_INOTIFY_USER=y
+CONFIG_FILE_LOCKING=y
+# CONFIG_FHANDLE is not set
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_EVENTFD=y
+CONFIG_POSIX_TIMERS=y
+# CONFIG_ADVISE_SYSCALLS is not set
+# CONFIG_RSEQ is not set
+# CONFIG_MEMBARRIER is not set
+# CONFIG_CROSS_MEMORY_ATTACH is not set
+# CONFIG_PROC_PAGE_MONITOR is not set
+# CONFIG_COREDUMP is not set
+CONFIG_VM_EVENT_COUNTERS=y
+# CONFIG_ETHTOOL_NETLINK is not set
+# CONFIG_SWAP is not set
+CONFIG_FW_LOADER=y
+# CONFIG_FW_LOADER_USER_HELPER is not set
+# CONFIG_FW_LOADER_COMPRESS is not set
+# CONFIG_FW_UPLOAD is not set
+# CONFIG_FW_CACHE is not set
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30
+CONFIG_SOFTLOCKUP_DETECTOR=y
+# CONFIG_INPUT also covers the PS/2 mouse and AT keyboard drivers that default
+# CONFIG_VT is not set
+# CONFIG_INPUT is not set
+# CONFIG_SERIO is not set
+# CONFIG_HID_SUPPORT is not set
+# CONFIG_LEGACY_TIOCSTI is not set
+# CONFIG_LDISC_AUTOLOAD is not set
+# CONFIG_HW_RANDOM is not set
+# CONFIG_PTP_1588_CLOCK is not set
+# CONFIG_PPS is not set
+# CONFIG_NVMEM is not set
+# CONFIG_MQ_IOSCHED_DEADLINE is not set
+# CONFIG_MQ_IOSCHED_KYBER is not set
+CONFIG_PARTITION_ADVANCED=y
+# CONFIG_MSDOS_PARTITION is not set
+# CONFIG_EFI_PARTITION is not set
+# CONFIG_BLOCK_LEGACY_AUTOLOAD is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_PM is not set
+# CONFIG_SECCOMP is not set
+# CONFIG_DNOTIFY is not set
+CONFIG_EPOLL=y
+# CONFIG_SGETMASK_SYSCALL is not set
+# CONFIG_CACHESTAT_SYSCALL is not set
+# CONFIG_MIPS_FP_SUPPORT is not set
+# CONFIG_BQL is not set
+# CONFIG_NET_RX_BUSY_POLL is not set
+# CONFIG_SQUASHFS_ZLIB is not set
+# CONFIG_XZ_DEC_X86 is not set
+# CONFIG_XZ_DEC_POWERPC is not set
+# CONFIG_XZ_DEC_ARM is not set
+# CONFIG_XZ_DEC_ARMTHUMB is not set
+# CONFIG_XZ_DEC_ARM64 is not set
+# CONFIG_XZ_DEC_SPARC is not set
+# CONFIG_XZ_DEC_RISCV is not set
+# CONFIG_WLAN is not set
+# CONFIG_WIRELESS is not set
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_INIT_STACK_ALL_ZERO=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_INIT_ON_FREE_DEFAULT_ON=y
+CONFIG_LIST_HARDENED=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+CONFIG_SCHED_STACK_END_CHECK=y
+CONFIG_SECURITY_DMESG_RESTRICT=y
+# CONFIG_COMPAT_BRK is not set
+CONFIG_ARCH_MMAP_RND_BITS=15
+CONFIG_DEFAULT_MMAP_MIN_ADDR=65536
+# CONFIG_BPF_SYSCALL is not set
+# CONFIG_PERF_EVENTS is not set
+# CONFIG_USERFAULTFD is not set
+# CONFIG_KEXEC is not set
+# CONFIG_MAGIC_SYSRQ is not set
+# CONFIG_PROC_KCORE is not set
+# CONFIG_DEBUG_FS is not set
+# CONFIG_CPU_MIPS32 is not set
+# CONFIG_CPU_MIPS32_R1 is not set
+# CONFIG_CPU_MIPS32_R2 is not set
+# CONFIG_CPU_MIPS32_R5 is not set
+# CONFIG_CPU_MIPS32_R6 is not set
+# CONFIG_CPU_MIPSR1 is not set
+# CONFIG_CPU_MIPSR2 is not set
+CONFIG_ARCH_FORCE_MAX_ORDER=10
+CONFIG_HZ=250
+# CONFIG_MIPS_FP_SUPPORT is not set
+# CONFIG_MIPS_O32_FP64_SUPPORT is not set
+CONFIG_CPU_NEEDS_NO_SMARTMIPS_OR_MICROMIPS=y
+# CONFIG_OF_PARTITION is not set
+# CONFIG_OF_RESERVED_MEM is not set
+# CONFIG_OF_OVERLAY is not set
+# CONFIG_IPV6 is not set
+# CONFIG_ISDN is not set
+# CONFIG_BPF is not set
+# CONFIG_CGROUPS is not set
+# CONFIG_NAMESPACES is not set
+# CONFIG_SECCOMP is not set
+# CONFIG_KEYS is not set
+# CONFIG_CRYPTO is not set
+# CONFIG_DEBUG_KERNEL is not set
+# CONFIG_KALLSYMS is not set
+# CONFIG_KALLSYMS_UNCOMPRESSED is not set
+# CONFIG_DEBUG_FS is not set
+# CONFIG_BPF_JIT is not set
+# CONFIG_BPF_JIT_ALWAYS_ON is not set
+# CONFIG_BPF_JIT_DEFAULT_ON is not set
+# CONFIG_CRYPTO_MANAGER is not set
+# CONFIG_CRYPTO_MANAGER2 is not set
+# CONFIG_CRYPTO_ALGAPI is not set
+# CONFIG_CRYPTO_ALGAPI2 is not set
+# CONFIG_CRYPTO_AEAD is not set
+# CONFIG_CRYPTO_AEAD2 is not set
+# CONFIG_CRYPTO_SKCIPHER is not set
+# CONFIG_CRYPTO_SKCIPHER2 is not set
+# CONFIG_CRYPTO_HASH is not set
+# CONFIG_CRYPTO_HASH2 is not set
+# CONFIG_CRYPTO_RNG2 is not set
+# CONFIG_CRYPTO_AKCIPHER2 is not set
+# CONFIG_CRYPTO_KPP2 is not set
+# CONFIG_CRYPTO_ACOMP2 is not set
+# CONFIG_CRYPTO_NULL is not set
+# CONFIG_CRYPTO_AES is not set
+# CONFIG_CRYPTO_CTR is not set
+# CONFIG_CRYPTO_ECB is not set
+# CONFIG_CRYPTO_CCM is not set
+# CONFIG_CRYPTO_GCM is not set
+# CONFIG_CRYPTO_GHASH is not set
+# CONFIG_CRYPTO_LIB_AES is not set
+# CONFIG_CRYPTO_LIB_ARC4 is not set
+# CONFIG_CRYPTO_LIB_GF128MUL is not set
+# CONFIG_CRYPTO_LIB_SHA256 is not set
+# CONFIG_CRYPTO_LIB_UTILS is not set
+# CONFIG_DEBUG_INFO is not set
+CONFIG_DEBUG_INFO_NONE=y
+# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+# CONFIG_DEBUG_INFO_DWARF4 is not set
+# CONFIG_DEBUG_INFO_DWARF5 is not set
+# CONFIG_DEBUG_INFO_COMPRESSED_NONE is not set
+# CONFIG_DEBUG_INFO_REDUCED is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_BTF_MODULES is not set
+# CONFIG_DEBUG_INFO_SPLIT is not set
+# CONFIG_MPTCP is not set
+# CONFIG_NET_SCHED is not set
+# CONFIG_NET_CLS is not set
+# CONFIG_NET_CLS_ACT is not set
+# CONFIG_NET_ACT is not set
+# CONFIG_NET_EMATCH is not set
+# CONFIG_NET_IPIP is not set
+# CONFIG_NET_IPGRE is not set
+# CONFIG_NET_IPGRE_DEMUX is not set
+# CONFIG_NET_UDP_TUNNEL is not set
+# CONFIG_NET_FOU is not set
+# CONFIG_VXLAN is not set
+# CONFIG_GENEVE is not set
+# CONFIG_IP_MULTICAST is not set
+# CONFIG_IP_MULTIPLE_TABLES is not set
+# CONFIG_IP_MROUTE is not set
+# CONFIG_IP_MROUTE_MULTIPLE_TABLES is not set
+# CONFIG_IP_PIMSM_V1 is not set
+# CONFIG_IP_PIMSM_V2 is not set
+CONFIG_BRIDGE_IGMP_SNOOPING=y
+# CONFIG_INET_DIAG is not set
+# CONFIG_PACKET_DIAG is not set
+# CONFIG_UNIX_DIAG is not set
+# CONFIG_NETLINK_DIAG is not set
+# CONFIG_XFRM is not set
+# CONFIG_XFRM_USER is not set
+# CONFIG_INET_ESP is not set
+# CONFIG_INET_AH is not set
+# CONFIG_MTD_CFI is not set
+# CONFIG_MTD_JEDECPROBE is not set
+# CONFIG_MTD_NAND is not set
+# CONFIG_MTD_UBI is not set
+# CONFIG_MTD_RAM is not set
+# CONFIG_MTD_ROM is not set
+# CONFIG_MTD_PHRAM is not set
+# CONFIG_MTD_SLRAM is not set
+# CONFIG_GPIO_SYSFS is not set
+# CONFIG_GPIO_CDEV is not set
+# CONFIG_GPIO_GENERIC is not set
+# CONFIG_HWMON is not set
+# CONFIG_HARDENED_USERCOPY is not set
+# CONFIG_INIT_ON_ALLOC_DEFAULT_ON is not set
+# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set
+# CONFIG_FORTIFY_SOURCE is not set
+# CONFIG_LIST_HARDENED is not set
+# CONFIG_BUG_ON_DATA_CORRUPTION is not set
+# CONFIG_SCHED_STACK_END_CHECK is not set
+# CONFIG_SECURITY_DMESG_RESTRICT is not set
 
 # --- RTL9602C board and DSA switch ---
 CONFIG_RTL9602C=y
@@ -26,10 +282,10 @@ CONFIG_PHYLIB=y
 CONFIG_PHYLINK=y
 CONFIG_PCS=y
 
-# --- PON: off for stage 1 (no GPON MAC activation) ---
-# CONFIG_PON is not set
-# CONFIG_PON_RTL9602C is not set
-# CONFIG_PON_GN25L95 is not set
+# --- PON: GPON build (config.fragment); stage 1 had these off ---
+CONFIG_PON=y
+CONFIG_PON_RTL9602C=y
+CONFIG_PON_GN25L95=y
 
 # --- optics bus (SFF-8472 at 0x50/0x51; /dev/i2c-0 for diagnostics) ---
 CONFIG_I2C=y
@@ -67,3 +323,23 @@ CONFIG_REALTEK_OTTO_WDT=y
 # --- size: stage-1 open-dfp trims kept (see SIZE-TRIM.md) ---
 # CONFIG_IP_ROUTE_MULTIPATH is not set
 # CONFIG_IP_ROUTE_VERBOSE is not set
+
+# ---- 3. size trims (measured against the 1,359,872 B slot; see the build report) ----
+# PTP block: rtl9602c-ptp.o (~6.7 KB) and its hooks. Off: the switch runs without
+# the PTP clock and timestamping; the timestamp hooks answer -EOPNOTSUPP.
+# CONFIG_NET_DSA_RTL9602C_PTP is not set
+# gpiolib character devices (/dev/gpiochipN, ~13.5 KB). GPIO_SYSFS selects
+# GPIO_CDEV, so both are off. The optics TX-disable line is used from the kernel.
+# CONFIG_GPIO_CDEV is not set
+# No LEDs node in the DTS and no RF kill switch on the 2C2.
+# CONFIG_LEDS_CLASS is not set
+# CONFIG_RFKILL is not set
+# Stack protector and the watchdog-style lockup detectors: the odi-oss seed
+# had them, the DSA image is larger, so they are the first cut. Re-enable only
+# with the size budget.
+# CONFIG_STACKPROTECTOR is not set
+# CONFIG_STACKPROTECTOR_STRONG is not set
+# CONFIG_DETECT_HUNG_TASK is not set
+# CONFIG_SOFTLOCKUP_DETECTOR is not set
+# CONFIG_WQ_WATCHDOG is not set
+# CONFIG_VM_EVENT_COUNTERS is not set

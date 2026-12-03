@@ -1,7 +1,8 @@
 Subject: add the ODI DFP-34X-2C2 device tree and select it first
 
-From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 (OpenWrt generic).
-Stock 2C2 partitions, PON off for the first image, bank 1 k1 read-only,
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 (open-dfp base).
+Stock 2C2 partitions, PON off for the first image. Slot 1 (k1/r1) is the DSA trial:
+k1 read-only,
 r1 writable with linux,rootfs (rootfs_data split). The 2C3 DTB stays built for reference; the 2C2 blob is first,
 so __dtb_start selects it.
 ---
@@ -17,7 +18,7 @@ index 2da1fcd22..9ac173f5a 100644
  dtb-$(CONFIG_RTL9602C)		+= dfp-34x-2c3.dtb
 diff --git a/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts b/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts
 new file mode 100644
-index 000000000..aeaa67706
+index 000000000..b36f85180
 --- /dev/null
 +++ b/arch/mips/boot/dts/realtek/dfp-34x-2c2.dts
 @@ -0,0 +1,262 @@
@@ -165,7 +166,7 @@ index 000000000..aeaa67706
 +				reg = <0x044000 0x03c000>;
 +			};
 +
-+			/* Bank 0: the trial slot, writable for a test image */
++			/* Slot 0 (k0/r0): the odi-oss fallback slot, writable */
 +			partition@80000 {
 +				label = "k0";
 +				reg = <0x080000 0x14c000>;
@@ -176,7 +177,7 @@ index 000000000..aeaa67706
 +				reg = <0x1cc000 0x274000>;
 +			};
 +
-+			/* Bank 1: the committed fallback (live sw_commit=1) */
++			/* Slot 1 (k1/r1): the DSA trial slot. k1 read-only (boot policy) */
 +			partition@440000 {
 +				label = "k1";
 +				reg = <0x440000 0x14c000>;
@@ -184,7 +185,7 @@ index 000000000..aeaa67706
 +			};
 +
 +			/*
-+			 * Rootfs of bank 1. linux,rootfs lets the generic squashfs
++			 * Rootfs of slot 1 (DSA trial). linux,rootfs lets the generic squashfs
 +			 * splitter place rootfs_data in the tail (0x7f4000, 48 KiB).
 +			 * Writable on purpose, see the header.
 +			 */

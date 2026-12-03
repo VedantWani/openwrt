@@ -1,25 +1,27 @@
 Subject: Kconfig/Makefile/arch/core edits for RTL9602C DSA+PON
 
-From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 + odi-oss.
+From open-dfp-34x-2c 7a12bb0 (GPL-2.0), against Linux 6.18.64 (open-dfp base). Rebased onto OpenWrt generic 6.18:
+the Lexra probe case, the DSA tag value (35, after YT922X_4B) and the
+rtl9602c-objs lines (at EOF of realtek/Makefile) follow the OpenWrt tree.
 The series builds only when applied completely.
 ---
 diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
-index 1bfd99f2e..c26e52cd9 100644
+index 41a00fa86..1b9d826a9 100644
 --- a/arch/mips/Kbuild.platforms
 +++ b/arch/mips/Kbuild.platforms
-@@ -24,6 +24,7 @@ platform-$(CONFIG_PIC32MZDA)		+= pic32/
+@@ -23,6 +23,7 @@ platform-$(CONFIG_MACH_NINTENDO64)	+= n64/
+ platform-$(CONFIG_PIC32MZDA)		+= pic32/
  platform-$(CONFIG_RALINK)		+= ralink/
- platform-$(CONFIG_MACH_RTL8686)		+= rtl8686/
  platform-$(CONFIG_MIKROTIK_RB532)	+= rb532/
 +platform-$(CONFIG_RTL9602C)		+= rtl9602c/
  platform-$(CONFIG_SGI_IP22)		+= sgi-ip22/
  platform-$(CONFIG_SGI_IP27)		+= sgi-ip27/
  platform-$(CONFIG_SGI_IP28)		+= sgi-ip22/
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
-index e9757b677..c7d73becc 100644
+index 3d5e1c5b4..859dfd664 100644
 --- a/arch/mips/Kconfig
 +++ b/arch/mips/Kconfig
-@@ -703,6 +703,30 @@ config RALINK
+@@ -695,6 +695,30 @@ config RALINK
  	select ARCH_HAS_RESET_CONTROLLER
  	select RESET_CONTROLLER
  
@@ -50,7 +52,7 @@ index e9757b677..c7d73becc 100644
  config MACH_REALTEK_RTL
  	bool "Realtek RTL838x/RTL839x based machines"
  	select MIPS_GENERIC
-@@ -2207,6 +2231,14 @@ config CPU_R2300_FPU
+@@ -2195,6 +2219,14 @@ config CPU_R2300_FPU
  	depends on MIPS_FP_SUPPORT
  	default y if CPU_R3000
  
@@ -132,7 +134,7 @@ index c1a540669..4b7586781 100644
 +
  #endif /* __ASM_TLBMISC_H */
 diff --git a/arch/mips/kernel/cpu-r3k-probe.c b/arch/mips/kernel/cpu-r3k-probe.c
-index c004ccb45..629d63e80 100644
+index edcf04de0..629d63e80 100644
 --- a/arch/mips/kernel/cpu-r3k-probe.c
 +++ b/arch/mips/kernel/cpu-r3k-probe.c
 @@ -22,6 +22,7 @@
@@ -143,11 +145,10 @@ index c004ccb45..629d63e80 100644
  
  #include "fpu-probe.h"
  
-@@ -117,10 +118,45 @@ void cpu_probe(void)
+@@ -117,6 +118,47 @@ void cpu_probe(void)
  			c->options |= MIPS_CPU_FPU;
  		c->tlbsize = 64;
  		break;
--	case PRID_COMP_LEGACY | 0xdc00:	/* Lexra RLX5281 */
 +	case PRID_COMP_LEGACY | PRID_IMP_LEXRA:
 +		/* odi-oss board: same PRId, keep its own CPU description. */
 +		if (IS_ENABLED(CONFIG_MACH_RTL8686)) {
@@ -162,9 +163,7 @@ index c004ccb45..629d63e80 100644
 +		 * R3000. Without this case the BUG_ON() below would stop
 +		 * the boot before any console exists.
 +		 */
- 		c->cputype = CPU_R3000;
--		__cpu_name[cpu] = "RLX5281";
--		c->options = MIPS_CPU_TLB | MIPS_CPU_NOFPUEX;
++		c->cputype = CPU_R3000;
 +		__cpu_name[cpu] = "Lexra LX5281";
 +		/*
 +		 * A full flush clears the whole TLB, entries 0 to 7
@@ -189,11 +188,13 @@ index c004ccb45..629d63e80 100644
 +		c->options = MIPS_CPU_TLB | MIPS_CPU_3K_CACHE |
 +			     MIPS_CPU_NOFPUEX | MIPS_CPU_LLSC;
 +		/* As on the R3000; the size is not probed and not verified. */
- 		c->tlbsize = 64;
- 		break;
++		c->tlbsize = 64;
++		break;
  	}
+ 
+ 	BUG_ON(!__cpu_name[cpu]);
 diff --git a/arch/mips/kernel/relocate_kernel.S b/arch/mips/kernel/relocate_kernel.S
-index de894a021..357c58d5d 100644
+index a43c683cf..952ea9f95 100644
 --- a/arch/mips/kernel/relocate_kernel.S
 +++ b/arch/mips/kernel/relocate_kernel.S
 @@ -10,6 +10,8 @@
@@ -202,10 +203,10 @@ index de894a021..357c58d5d 100644
  #include <asm/addrspace.h>
 +#include <asm/lexra-cctl.h>
 +#include <asm/sync.h>
+ #include "machine_kexec.h"
  
  #include <kernel-entry-init.h>
- 
-@@ -92,8 +94,20 @@ done:
+@@ -93,8 +95,20 @@ done:
  	syncw
  	synci		0($0)
  	.set pop
@@ -227,7 +228,7 @@ index de894a021..357c58d5d 100644
  #endif
  	/* jump to kexec_start_address */
  	j		s1
-@@ -129,7 +143,7 @@ LEAF(kexec_smp_wait)
+@@ -130,7 +144,7 @@ LEAF(kexec_smp_wait)
  #ifdef USE_KEXEC_SMP_WAIT_FINAL
  	kexec_smp_wait_final
  #else
@@ -345,7 +346,7 @@ index 6113d2fdd..dd236a7ba 100644
  		.flags	= TIMER_OF_BASE | TIMER_OF_CLOCK,
  	},
 diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
-index 3b7284938..7ec3eb1de 100644
+index 33ba7a0a1..72b3b87fa 100644
 --- a/drivers/gpio/Kconfig
 +++ b/drivers/gpio/Kconfig
 @@ -601,7 +601,7 @@ config GPIO_RDA
@@ -522,13 +523,13 @@ index d6eb6713e..2cbe46dea 100644
 +
 +	  If unsure, say N.
 diff --git a/drivers/net/dsa/realtek/Makefile b/drivers/net/dsa/realtek/Makefile
-index 17367bcba..77fa3b65d 100644
+index 72bb42e80..5bdec8453 100644
 --- a/drivers/net/dsa/realtek/Makefile
 +++ b/drivers/net/dsa/realtek/Makefile
-@@ -16,3 +16,5 @@ ifdef CONFIG_NET_DSA_REALTEK_RTL8366RB_LEDS
- rtl8366-objs 				+= rtl8366rb-leds.o
- endif
- obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb.o
+@@ -21,3 +21,5 @@ rtl8365mb-objs := rtl8365mb_main.o \
+ 		  rtl8365mb_vlan.o \
+ 		  rtl8365mb_l2.o \
+ # end of rtl8365mb-objs
 +obj-$(CONFIG_NET_DSA_RTL9602C)		+= rtl9602c.o
 +rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o rtl9602c-ptp.o
 diff --git a/drivers/net/ethernet/realtek/Kconfig b/drivers/net/ethernet/realtek/Kconfig
@@ -841,26 +842,26 @@ index bc68b4de5..a00cd378d 100644
  		if (!cxt->pstore.buf) {
  			pr_err("cannot allocate pstore crash dump buffer\n");
 diff --git a/include/net/dsa.h b/include/net/dsa.h
-index 5cb456bf4..db32323b8 100644
+index d6dafebac..9e9468bc5 100644
 --- a/include/net/dsa.h
 +++ b/include/net/dsa.h
-@@ -55,6 +55,7 @@ struct tc_action;
- #define DSA_TAG_PROTO_LAN937X_VALUE		27
- #define DSA_TAG_PROTO_VSC73XX_8021Q_VALUE	28
- #define DSA_TAG_PROTO_BRCM_LEGACY_FCS_VALUE	29
-+#define DSA_TAG_PROTO_RTL9602C_VALUE		30
+@@ -60,6 +60,7 @@ struct tc_action;
+ #define DSA_TAG_PROTO_YT921X_VALUE		32
+ #define DSA_TAG_PROTO_YT922X_VALUE		33
+ #define DSA_TAG_PROTO_YT922X_4B_VALUE		34
++#define DSA_TAG_PROTO_RTL9602C_VALUE		35
  
  enum dsa_tag_protocol {
  	DSA_TAG_PROTO_NONE		= DSA_TAG_PROTO_NONE_VALUE,
-@@ -87,6 +88,7 @@ enum dsa_tag_protocol {
- 	DSA_TAG_PROTO_RZN1_A5PSW	= DSA_TAG_PROTO_RZN1_A5PSW_VALUE,
- 	DSA_TAG_PROTO_LAN937X		= DSA_TAG_PROTO_LAN937X_VALUE,
- 	DSA_TAG_PROTO_VSC73XX_8021Q	= DSA_TAG_PROTO_VSC73XX_8021Q_VALUE,
+@@ -97,6 +98,7 @@ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_YT921X		= DSA_TAG_PROTO_YT921X_VALUE,
+ 	DSA_TAG_PROTO_YT922X		= DSA_TAG_PROTO_YT922X_VALUE,
+ 	DSA_TAG_PROTO_YT922X_4B		= DSA_TAG_PROTO_YT922X_4B_VALUE,
 +	DSA_TAG_PROTO_RTL9602C		= DSA_TAG_PROTO_RTL9602C_VALUE,
  };
  
  struct dsa_switch;
-@@ -958,6 +960,8 @@ struct dsa_switch_ops {
+@@ -978,6 +980,8 @@ struct dsa_switch_ops {
  				     const u8 *sel, int nsel);
  	int	(*port_get_apptrust)(struct dsa_switch *ds, int port, u8 *sel,
  				     int *nsel);
@@ -870,7 +871,7 @@ index 5cb456bf4..db32323b8 100644
  	/*
  	 * Suspend and resume
 diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
-index 596ab9791..16c809089 100644
+index 70a02ee14..80f63faf4 100644
 --- a/include/net/flow_offload.h
 +++ b/include/net/flow_offload.h
 @@ -32,6 +32,10 @@ struct flow_match_vlan {
@@ -894,10 +895,10 @@ index 596ab9791..16c809089 100644
  			 struct flow_match_arp *out);
  void flow_rule_match_ipv4_addrs(const struct flow_rule *rule,
 diff --git a/include/uapi/linux/if_link.h b/include/uapi/linux/if_link.h
-index 857b83a04..f1804789d 100644
+index 1fb431490..1bb450910 100644
 --- a/include/uapi/linux/if_link.h
 +++ b/include/uapi/linux/if_link.h
-@@ -2009,4 +2009,95 @@ enum {
+@@ -2010,4 +2010,95 @@ enum {
  
  #define IFLA_OVPN_MAX	(__IFLA_OVPN_MAX - 1)
  
@@ -1012,7 +1013,7 @@ index bc5169482..9778e7875 100644
  			 struct flow_match_arp *out)
  {
 diff --git a/net/dsa/Kconfig b/net/dsa/Kconfig
-index 869cbe571..7c9b918cc 100644
+index 1b2b35184..195900b90 100644
 --- a/net/dsa/Kconfig
 +++ b/net/dsa/Kconfig
 @@ -24,6 +24,14 @@ config NET_DSA_TAG_NONE
@@ -1031,22 +1032,22 @@ index 869cbe571..7c9b918cc 100644
  	tristate "Tag driver for Atheros AR9331 SoC with built-in switch"
  	help
 diff --git a/net/dsa/Makefile b/net/dsa/Makefile
-index 555c07cfe..642a1a7f7 100644
+index b40352a42..3405ba891 100644
 --- a/net/dsa/Makefile
 +++ b/net/dsa/Makefile
-@@ -29,6 +29,7 @@ obj-$(CONFIG_NET_DSA_TAG_KSZ) += tag_ksz.o
- obj-$(CONFIG_NET_DSA_TAG_LAN9303) += tag_lan9303.o
- obj-$(CONFIG_NET_DSA_TAG_MTK) += tag_mtk.o
+@@ -31,6 +31,7 @@ obj-$(CONFIG_NET_DSA_TAG_MTK) += tag_mtk.o
+ obj-$(CONFIG_NET_DSA_TAG_MXL_862XX) += tag_mxl862xx.o
+ obj-$(CONFIG_NET_DSA_TAG_MXL_862XX_8021Q) += tag_mxl862xx_8021q.o
  obj-$(CONFIG_NET_DSA_TAG_NONE) += tag_none.o
 +obj-$(CONFIG_NET_DSA_TAG_RTL9602C) += tag_rtl9602c.o
  obj-$(CONFIG_NET_DSA_TAG_OCELOT) += tag_ocelot.o
  obj-$(CONFIG_NET_DSA_TAG_OCELOT_8021Q) += tag_ocelot_8021q.o
  obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca.o
 diff --git a/net/dsa/user.c b/net/dsa/user.c
-index f59d66f09..95d7cc6fa 100644
+index 9eb64c1b5..89e1db403 100644
 --- a/net/dsa/user.c
 +++ b/net/dsa/user.c
-@@ -1723,6 +1723,17 @@ static int dsa_user_setup_ft_block(struct dsa_switch *ds, int port,
+@@ -1739,6 +1739,17 @@ static int dsa_user_setup_ft_block(struct dsa_switch *ds, int port,
  				   void *type_data)
  {
  	struct net_device *conduit = dsa_port_to_conduit(dsa_to_port(ds, port));
@@ -1064,7 +1065,7 @@ index f59d66f09..95d7cc6fa 100644
  
  	if (!conduit->netdev_ops->ndo_setup_tc)
  		return -EOPNOTSUPP;
-@@ -2437,6 +2448,72 @@ static int __maybe_unused dsa_user_dcbnl_ieee_delapp(struct net_device *dev,
+@@ -2453,6 +2464,72 @@ static int __maybe_unused dsa_user_dcbnl_ieee_delapp(struct net_device *dev,
  	}
  }
  
@@ -1137,7 +1138,7 @@ index f59d66f09..95d7cc6fa 100644
  /* Pre-populate the DCB application priority table with the priorities
   * configured during switch setup, which we read from hardware here.
   */
-@@ -2530,6 +2607,8 @@ static const struct dcbnl_rtnl_ops __maybe_unused dsa_user_dcbnl_ops = {
+@@ -2546,6 +2623,8 @@ static const struct dcbnl_rtnl_ops __maybe_unused dsa_user_dcbnl_ops = {
  	.ieee_delapp		= dsa_user_dcbnl_ieee_delapp,
  	.dcbnl_setapptrust	= dsa_user_dcbnl_set_apptrust,
  	.dcbnl_getapptrust	= dsa_user_dcbnl_get_apptrust,

@@ -54,12 +54,12 @@ index 2cbe46dea..53574a52d 100644
  	bool "KUnit tests of the Realtek RTL9602C switch driver" if !KUNIT_ALL_TESTS
  	depends on NET_DSA_RTL9602C && KUNIT=y
 diff --git a/drivers/net/dsa/realtek/Makefile b/drivers/net/dsa/realtek/Makefile
-index 77fa3b65d..3d5a2d721 100644
+index 5bdec8453..7a940b4aa 100644
 --- a/drivers/net/dsa/realtek/Makefile
 +++ b/drivers/net/dsa/realtek/Makefile
-@@ -17,4 +17,5 @@ rtl8366-objs 				+= rtl8366rb-leds.o
- endif
- obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb.o
+@@ -22,4 +22,5 @@ rtl8365mb-objs := rtl8365mb_main.o \
+ 		  rtl8365mb_l2.o \
+ # end of rtl8365mb-objs
  obj-$(CONFIG_NET_DSA_RTL9602C)		+= rtl9602c.o
 -rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o rtl9602c-ptp.o
 +rtl9602c-objs := rtl9602c-main.o rtl9602c-l2.o rtl9602c-pon-host.o rtl9602c-optics.o rtl9602c-offload.o
