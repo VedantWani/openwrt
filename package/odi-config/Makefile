@@ -55,8 +55,8 @@ define Package/odi-config/install
 	$(INSTALL_BIN) ./files/etc/init.d/odi-config $(1)/etc/init.d/odi-config
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-odi-dsa-network $(1)/etc/uci-defaults/90-odi-dsa-network
-	$(if $(ODI_DSA),,$(INSTALL_BIN) ./files/etc/init.d/odi-switch $(1)/etc/init.d/odi-switch)
-	$(if $(ODI_DSA),,$(INSTALL_BIN) ./files/usr/sbin/odi-switch-boot $(1)/usr/sbin/odi-switch-boot)
+	$(if $(or $(ODI_DSA),$(CONFIG_TARGET_realtek_rtl9602c_dsa)),,$(INSTALL_BIN) ./files/etc/init.d/odi-switch $(1)/etc/init.d/odi-switch)
+	$(if $(or $(ODI_DSA),$(CONFIG_TARGET_realtek_rtl9602c_dsa)),,$(INSTALL_BIN) ./files/usr/sbin/odi-switch-boot $(1)/usr/sbin/odi-switch-boot)
 	$(INSTALL_BIN) ./files/usr/sbin/odi-netport $(1)/usr/sbin/odi-netport
 	$(INSTALL_BIN) ./files/etc/init.d/odi-netport $(1)/etc/init.d/odi-netport
 endef

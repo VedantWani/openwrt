@@ -13,8 +13,8 @@ include $(INCLUDE_DIR)/package.mk
 # no omcid of odi-oss, no /proc/odi_*.
 #
 # Base views and the odi-settings store come from luci-app-odi and odi-config.
-# On a DSA build, luci-app-odi must NOT pull odi-tools (its Makefile is guarded
-# by ODI_DSA; that change belongs to the packaging lane).
+# On a DSA build, luci-app-odi must NOT pull odi-tools. Its Makefile is guarded
+# by ODI_DSA or CONFIG_TARGET_realtek_rtl9602c_dsa, so the subtarget alone suffices.
 define Package/luci-app-odi-dsa
   SECTION:=luci
   CATEGORY:=LuCI

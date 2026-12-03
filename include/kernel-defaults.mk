@@ -118,11 +118,11 @@ define Kernel/Configure/Default
 # copy CONFIG_KERNEL_* settings over to .config.target
 	awk '/^(#[[:space:]]+)?CONFIG_KERNEL/{sub("CONFIG_KERNEL_","CONFIG_");print}' $(TOPDIR)/.config >> $(LINUX_DIR)/.config.target
 	echo "# CONFIG_KALLSYMS_ALL is not set" >> $(LINUX_DIR)/.config.target
-	$(if $(CONFIG_TARGET_odi),,echo "CONFIG_KALLSYMS_UNCOMPRESSED=y" >> $(LINUX_DIR)/.config.target)
+	$(if $(or $(CONFIG_TARGET_realtek_rtl9602c),$(CONFIG_TARGET_realtek_rtl9602c_dsa)),,echo "CONFIG_KALLSYMS_UNCOMPRESSED=y" >> $(LINUX_DIR)/.config.target)
 	$(SCRIPT_DIR)/package-metadata.pl kconfig $(TMP_DIR)/.packageinfo $(TOPDIR)/.config $(KERNEL_PATCHVER) > $(LINUX_DIR)/.config.override
 	$(SCRIPT_DIR)/kconfig.pl 'm+' '+' $(LINUX_DIR)/.config.target /dev/null $(LINUX_DIR)/.config.override > $(LINUX_DIR)/.config.set
 	$(call Kernel/SetNoInitramfs)
-	$(if $(CONFIG_TARGET_odi),$(_SINGLE) $(KERNEL_MAKE) KCONFIG_CONFIG=$(LINUX_DIR)/.config.set olddefconfig)
+	$(if $(or $(CONFIG_TARGET_realtek_rtl9602c),$(CONFIG_TARGET_realtek_rtl9602c_dsa)),$(_SINGLE) $(KERNEL_MAKE) KCONFIG_CONFIG=$(LINUX_DIR)/.config.set olddefconfig)
 	rm -rf $(KERNEL_BUILD_DIR)/modules
 	cmp -s $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config.prev || { \
 		cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config; \

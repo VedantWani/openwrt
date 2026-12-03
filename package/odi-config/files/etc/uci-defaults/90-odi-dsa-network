@@ -1,7 +1,7 @@
 #!/bin/sh
 # DSA image only (open-dfp-dsa + no odi-oss switch init): make the br0 bridge
 # use the sfp netdev as its host port instead of the odi-oss eth0.2 demux
-# device from target/linux/odi/base-files/etc/config/network.
+# device from target/linux/realtek/rtl9602c and rtl9602c-dsa base-files/etc/config/network.
 #
 # Runs from /etc/uci-defaults on first boot (before netifd). It is a no-op on
 # odi-oss, where /usr/sbin/dsa-vlan-mode does not exist, and on a DSA image

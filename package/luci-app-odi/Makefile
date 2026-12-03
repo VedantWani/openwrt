@@ -16,7 +16,7 @@ define Package/luci-app-odi
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=ODI XPON / OMCI settings
-  DEPENDS:=+luci-base +rpcd-mod-file +ucode-mod-fs +ucode-mod-ubus +odi-config $(if $(ODI_DSA),,+odi-tools)
+  DEPENDS:=+luci-base +rpcd-mod-file +ucode-mod-fs +ucode-mod-ubus +odi-config $(if $(or $(ODI_DSA),$(CONFIG_TARGET_realtek_rtl9602c_dsa)),,+odi-tools)
   PKGARCH:=all
 endef
 

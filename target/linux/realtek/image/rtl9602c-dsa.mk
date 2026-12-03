@@ -1,37 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
-include $(TOPDIR)/rules.mk
-include $(INCLUDE_DIR)/image.mk
 
-KERNEL_LOADADDR := 0x80000000
-KERNEL_ENTRY := 0x80000000
-
-define Device/Default
-  PROFILES := Default
-  DEVICE_VENDOR := ODI
-  DEVICE_MODEL := DFP-34X-2C2
-  KERNEL := kernel-bin | lzma | uImage lzma
-  KERNEL_INSTALL := 1
-  FILESYSTEMS := squashfs
-  IMAGES := rootfs.img
-  IMAGE/rootfs.img := append-rootfs | pad-rootfs
-  SUPPORTED_DEVICES := odi,dfp-34x-2c2
-endef
-
-define Device/odi_dfp34x
-  DEVICE_VENDOR := ODI
-  DEVICE_MODEL := DFP-34X-2C2
-  DEVICE_PACKAGES :=
-endef
-# odi-oss kernel only: the rtl9602c-dsa subtarget builds its own device below.
-ifneq ($(SUBTARGET),rtl9602c-dsa)
-TARGET_DEVICES += odi_dfp34x
-endif
-
-# DSA stage 1: device of the rtl9602c-dsa subtarget (open-dfp kernel, built by
-# this target from target/linux/odi/rtl9602c-dsa). Nothing here adds mtdparts=
-# or root=: the flash map comes from the DTB and the loader supplies root=.
-# See openwrt-port/dsa-port/KERNEL-INTEGRATION.md.
-ifeq ($(SUBTARGET),rtl9602c-dsa)
+# RTL9602C SFP ONU, open-dfp DSA stage-1 kernel (subtarget rtl9602c-dsa).
+# The kernel has a built-in DTB, so no DTS is selected. Device/Default is
+# inherited by image.mk; the fields below override it.
+# Nothing here adds mtdparts= or root=: the flash map comes from the DTB and
+# the loader supplies root=. See openwrt-port/dsa-port/KERNEL-INTEGRATION.md.
 
 ODI_DSA_LOADADDR := 0x80100000
 ODI_KERNEL_SLOT := 1359872
@@ -54,13 +27,15 @@ define Device/odi_dfp34x_dsa
   DEVICE_VENDOR := ODI
   DEVICE_MODEL := DFP-34X-2C2
   DEVICE_VARIANT := DSA
-  DEVICE_PACKAGES :=
+  DEVICE_DTS :=
+  DEVICE_PACKAGES := -firewall4 -odhcp6c -uboot-envtools -kmod-gpio-button-hotplug -ethtool
   KERNEL_LOADADDR := $(ODI_DSA_LOADADDR)
   KERNEL_ENTRY := $(ODI_DSA_ENTRY)
   KERNEL := kernel-bin | lzma | uImage lzma | odi-dsa-check
+  KERNEL_INSTALL := 1
+  FILESYSTEMS := squashfs
+  IMAGES := rootfs.img
+  IMAGE/rootfs.img := append-rootfs | pad-rootfs
+  SUPPORTED_DEVICES := odi,dfp-34x-2c2
 endef
 TARGET_DEVICES += odi_dfp34x_dsa
-
-endif
-
-$(eval $(call BuildImage))
